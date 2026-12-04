@@ -7,7 +7,9 @@ copies) is tracked in ``copies``; ``placements`` keeps the durable anchor of
 each logical member.
 """
 import copy
+import fcntl
 import json
+import os
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -29,16 +31,35 @@ class Member:
     eligible: tuple = ()
 
 
+@dataclass(frozen=True)
+class FederatedMember:
+    name: str
+    slots: int
+    eligible: tuple = ()
+
+
 class NoPlacement(ValueError):
     pass
+
+
+class SearchBudgetExhausted(NoPlacement):
+    """The per-call candidate inspection budget was used up."""
 
 
 class DrainBlocked(NoPlacement):
     """A physical layout exists, but every option strands the active drain."""
 
 
+class GuardBlocked(NoPlacement):
+    """A physical layout exists, but every option breaks the guard spec."""
+
+
 class DrainConflict(Exception):
     """A drain registration, query or acknowledgement is not permitted."""
+
+
+class FederationConflict(Exception):
+    """Another cross-pool change is still executing, or a pending one exists."""
 
 
 class _Budget:
@@ -48,13 +69,13 @@ class _Budget:
     def tick(self):
         self.n -= 1
         if self.n < 0:
-            raise NoPlacement('placement search budget exhausted')
+            raise SearchBudgetExhausted('placement search budget exhausted')
 
 
 class _State:
     """Mutable planner state: copies, anchors, physical usage and drain config."""
 
-    def __init__(self, workers, anchors, copies, jobs, drain_worker):
+    def __init__(self, workers, anchors, copies, jobs, drain_worker, extra_usage=None):
         self.workers = workers          # name -> (rack, capacity)
         self.anchors = anchors          # (job, member) -> anchor worker
         self.copies = copies            # (job, member) -> [[worker, slots, role], ...]
@@ -63,6 +84,9 @@ class _State:
         self.usage = {name: 0 for name in workers}
         for rows in copies.values():
             for worker, slots, _ in rows:
+                self.usage[worker] += slots
+        for worker, slots in (extra_usage or {}).items():
+            if worker in self.usage:
                 self.usage[worker] += slots
 
     def solved(self):
@@ -217,6 +241,35 @@ class _State:
         return dfs(0)
 
 
+def _guard_fits(catalog, free, members, spread, budget):
+    """Can the full guard spec be placed in ``free`` slots of ``catalog``?"""
+    options = {m.name: [(name, catalog[name][0]) for name in catalog
+                        if free.get(name, 0) >= m.slots and (not m.eligible or name in m.eligible)]
+               for m in members}
+    ordered = sorted(members, key=lambda m: (len(options[m.name]), -m.slots, m.name))
+    used, racks = {}, set()
+
+    def search(index):
+        if index == len(ordered):
+            return True
+        member = ordered[index]
+        for name, rack in options[member.name]:
+            budget.tick()
+            if used.get(name, 0) + member.slots > free.get(name, 0) or (spread and rack in racks):
+                continue
+            used[name] = used.get(name, 0) + member.slots
+            if spread:
+                racks.add(rack)
+            if search(index + 1):
+                return True
+            if spread:
+                racks.remove(rack)
+            used[name] -= member.slots
+        return False
+
+    return search(0)
+
+
 class Scheduler:
     def __init__(self, path, workers):
         self.path = path
@@ -239,6 +292,12 @@ class Scheduler:
             db.execute('CREATE TABLE IF NOT EXISTS drain_actions (drain_worker TEXT, seq INTEGER, job TEXT, '
                        'member TEXT, kind TEXT, worker TEXT, slots INTEGER, state TEXT, result INTEGER, '
                        'PRIMARY KEY(drain_worker,seq))')
+            db.execute('CREATE TABLE IF NOT EXISTS guards (id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'spread INTEGER, members TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS fed_occupancy (job TEXT, member TEXT, worker TEXT, '
+                       'slots INTEGER, coord TEXT, state TEXT, PRIMARY KEY(job,member))')
+            db.execute('CREATE TABLE IF NOT EXISTS fed_pool_owner (id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'coord TEXT)')
             current = db.execute('SELECT * FROM workers ORDER BY name').fetchall()
             if current and current != rows:
                 raise ValueError('worker catalog differs from stored catalog')
@@ -273,18 +332,36 @@ class Scheduler:
                 return self._reserve_plain(db, job, members, spread)
             return self._reserve_with_drain(db, job, members, spread, active[0])
 
-    def _reserve_plain(self, db, job, members, spread):
+    def _free_workers(self, db):
         blocked = {row[0] for row in db.execute('SELECT worker FROM drains')}
-        workers = db.execute('SELECT w.name,w.rack,w.slots-COALESCE(SUM(p.slots),0) '
-                             'FROM workers w LEFT JOIN placements p ON w.name=p.worker '
-                             'GROUP BY w.name ORDER BY w.name').fetchall()
-        workers = [(name, rack, -1 if name in blocked else free) for name, rack, free in workers]
-        placement = self._solve(workers, members, spread)
+        rows = db.execute(
+            'SELECT w.name, w.rack, '
+            'w.slots '
+            '- COALESCE((SELECT SUM(p.slots) FROM placements p WHERE p.worker=w.name), 0) '
+            '- COALESCE((SELECT SUM(f.slots) FROM fed_occupancy f WHERE f.worker=w.name), 0) '
+            'FROM workers w ORDER BY w.name').fetchall()
+        return [(name, rack, -1 if name in blocked else free) for name, rack, free in rows]
+
+    def _reserve_plain(self, db, job, members, spread):
+        workers = self._free_workers(db)
+        guard = self._load_guard(db)
+        budget = _Budget()
+        if guard is None:
+            placement = self._solve(workers, members, spread, budget=budget)
+            self._insert_reservation(db, job, members, placement)
+            return placement
+        placement, physical, guard_blocked = self._solve_guarded(
+            workers, members, spread, guard, budget)
+        if placement is None:
+            if physical and guard_blocked:
+                raise GuardBlocked('guard blocked by new reservation')
+            raise NoPlacement('no complete layout fits')
         self._insert_reservation(db, job, members, placement)
         return placement
 
     def _reserve_with_drain(self, db, job, members, spread, drain_worker):
         state = self._load_state(db, drain_worker)
+        guard = self._load_guard(db)
         blocked = {row[0] for row in db.execute('SELECT worker FROM drains')}
         options = {}
         for member in members:
@@ -298,12 +375,23 @@ class Scheduler:
             options[member.name] = choices
         ordered = sorted(members, key=lambda m: (len(options[m.name]), -m.slots, m.name))
         budget = _Budget()
-        assignment, racks, physical = {}, set(), []
+        assignment, racks = {}, set()
+        physical, drain_ok, guard_break = [], [], []
 
         def search(index):
             if index == len(ordered):
                 physical.append(True)
-                return state.find_path(budget) is not None
+                if state.find_path(budget) is None:
+                    return False
+                drain_ok.append(True)
+                if guard is not None and not _guard_fits(
+                        state.workers,
+                        {name: (-1 if name in blocked else state.workers[name][1] - state.usage[name])
+                         for name in state.workers},
+                        guard[1], guard[0], budget):
+                    guard_break.append(True)
+                    return False
+                return True
             member = ordered[index]
             for name, rack in options[member.name]:
                 budget.tick()
@@ -330,6 +418,8 @@ class Scheduler:
             return assignment
         if not physical:
             raise NoPlacement('no complete layout fits')
+        if guard is not None and drain_ok and guard_break:
+            raise GuardBlocked('guard blocked by new reservation')
         raise DrainBlocked('drain blocked by new reservation')
 
     @staticmethod
@@ -340,23 +430,21 @@ class Scheduler:
                        [(job, member.name, placement[member.name], member.slots) for member in members])
 
     @staticmethod
-    def _solve(workers, members, spread):
+    def _solve(workers, members, spread, *, budget=None):
         free = {name: slots for name, _, slots in workers}
         options = {m.name: [(name, rack) for name, rack, slots in workers
                             if slots >= m.slots and (not m.eligible or name in m.eligible)] for m in members}
         ordered = sorted(members, key=lambda m: (len(options[m.name]), -m.slots, m.name))
         assigned, racks = {}, set()
-        remaining = SEARCH_BUDGET
+        if budget is None:
+            budget = _Budget()
 
         def search(index):
-            nonlocal remaining
             if index == len(ordered):
                 return True
             member = ordered[index]
             for name, rack in options[member.name]:
-                remaining -= 1
-                if remaining < 0:
-                    raise NoPlacement('placement search budget exhausted')
+                budget.tick()
                 if free[name] < member.slots or (spread and rack in racks):
                     continue
                 free[name] -= member.slots
@@ -375,6 +463,104 @@ class Scheduler:
             raise NoPlacement('no complete layout fits')
         return assigned
 
+    @staticmethod
+    def _solve_guarded(workers, members, spread, guard, budget):
+        catalog = {name: (rack, slots) for name, rack, slots in workers}
+        free = {name: slots for name, _, slots in workers}
+        options = {m.name: [(name, rack) for name, rack, slots in workers
+                            if slots >= m.slots and (not m.eligible or name in m.eligible)] for m in members}
+        ordered = sorted(members, key=lambda m: (len(options[m.name]), -m.slots, m.name))
+        assigned, racks = {}, set()
+        physical, guard_blocked = [False], [False]
+        guard_spread, guard_members = guard
+
+        def search(index):
+            if index == len(ordered):
+                physical[0] = True
+                if _guard_fits(catalog, free, guard_members, guard_spread, budget):
+                    return dict(assigned)
+                guard_blocked[0] = True
+                return None
+            member = ordered[index]
+            for name, rack in options[member.name]:
+                budget.tick()
+                if free[name] < member.slots or (spread and rack in racks):
+                    continue
+                free[name] -= member.slots
+                assigned[member.name] = name
+                if spread:
+                    racks.add(rack)
+                found = search(index + 1)
+                if found is not None:
+                    return found
+                if spread:
+                    racks.remove(rack)
+                free[name] += member.slots
+                del assigned[member.name]
+            return None
+
+        result = search(0)
+        return result, physical[0], guard_blocked[0]
+
+    # ------------------------------------------------------------------- guards
+    @staticmethod
+    def _load_guard(db):
+        row = db.execute('SELECT spread, members FROM guards WHERE id=1').fetchone()
+        if not row:
+            return None
+        spread, raw = row
+        members = tuple(Member(m['name'], m['slots'], tuple(m['eligible'])) for m in json.loads(raw))
+        return bool(spread), members
+
+    @staticmethod
+    def _save_guard(db, members, spread):
+        raw = json.dumps([{'name': m.name, 'slots': m.slots, 'eligible': list(m.eligible)}
+                          for m in members])
+        db.execute('INSERT OR REPLACE INTO guards (id, spread, members) VALUES (1,?,?)',
+                   (int(spread), raw))
+
+    def set_guard(self, members, *, spread=False):
+        if members is not None:
+            members = tuple(members)
+            if (not 1 <= len(members) <= 12
+                    or len({m.name for m in members}) != len(members)
+                    or any(not isinstance(m.name, str) or not m.name or type(m.slots) is not int
+                           or not 1 <= m.slots <= 1024 for m in members)
+                    or not isinstance(spread, bool)):
+                raise ValueError('invalid guard spec')
+        elif not isinstance(spread, bool):
+            raise ValueError('invalid guard spec')
+        with self._db(write=True) as db:
+            if members is None:
+                db.execute('DELETE FROM guards')
+                return None
+            if db.execute("SELECT 1 FROM drains WHERE state='draining' LIMIT 1").fetchone():
+                raise DrainConflict('cannot set a guard while draining')
+            catalog = {row[0] for row in db.execute('SELECT name FROM workers')}
+            if any(m.eligible and any(name not in catalog for name in m.eligible) for m in members):
+                raise ValueError('unknown eligible worker')
+            workers = self._free_workers(db)
+            self._solve(workers, members, spread, budget=_Budget())
+            self._save_guard(db, members, spread)
+        return None
+
+    def claim_guard(self, job):
+        if not isinstance(job, str) or not job:
+            raise ValueError('invalid job')
+        with self._db(write=True) as db:
+            guard = self._load_guard(db)
+            if guard is None:
+                raise ValueError('no guard spec')
+            if db.execute("SELECT 1 FROM drains WHERE state='draining' LIMIT 1").fetchone():
+                raise DrainConflict('cannot claim a guard while draining')
+            if db.execute('SELECT 1 FROM placements WHERE job=? LIMIT 1', (job,)).fetchone():
+                raise ValueError('job already reserved')
+            workers = self._free_workers(db)
+            placement = self._solve(workers, guard[1], guard[0], budget=_Budget())
+            self._insert_reservation(db, job, guard[1], placement)
+            db.execute('DELETE FROM guards')
+        return placement
+
     # ------------------------------------------------------------------- drains
     def begin_drain(self, worker, profiles):
         if not isinstance(worker, str) or not worker:
@@ -390,6 +576,10 @@ class Scheduler:
                 raise DrainConflict('worker already draining or drained')
             if db.execute("SELECT 1 FROM drains WHERE state='draining' LIMIT 1").fetchone():
                 raise DrainConflict('another drain is in progress')
+            if db.execute('SELECT 1 FROM guards WHERE id=1').fetchone():
+                raise DrainConflict('a guard spec must be cleared before draining')
+            if db.execute('SELECT 1 FROM fed_occupancy LIMIT 1').fetchone():
+                raise DrainConflict('cross-pool reservations must be released before draining')
             reserved = {(job, member): (host, slots)
                         for job, member, host, slots in db.execute(
                             'SELECT job, member, worker, slots FROM placements')}
@@ -597,4 +787,437 @@ class Scheduler:
         for job, cfg in jobs.items():
             for member in cfg['members']:
                 copies.setdefault((job, member), [])
-        return _State(workers, anchors, copies, jobs, drain_worker)
+        extra = {}
+        for worker, slots in db.execute('SELECT worker, SUM(slots) FROM fed_occupancy GROUP BY worker'):
+            extra[worker] = extra.get(worker, 0) + slots
+        return _State(workers, anchors, copies, jobs, drain_worker, extra)
+
+
+# ===================================================================== federation
+class Federation:
+    """Coordinate gang reservations that span two or three independent pools.
+
+    ``path`` is a coordination SQLite database.  Each pool is an existing
+    :class:`Scheduler` backed by its own SQLite file.  A pool belongs to at most
+    one coordination database; the ownership is recorded in the pool itself.
+    """
+
+    MAX_JOBS = 16
+
+    def __init__(self, path, pools):
+        if not isinstance(pools, dict) or not 2 <= len(pools) <= 3:
+            raise ValueError('a federation needs two or three pools')
+        if any(not isinstance(name, str) or not name for name in pools):
+            raise ValueError('invalid pool name')
+        if any(not isinstance(sched, Scheduler) for sched in pools.values()):
+            raise ValueError('invalid pool scheduler')
+        self.path = os.path.abspath(str(path))
+        self.pools = dict(pools)
+        pool_paths = [os.path.abspath(str(s.path)) for s in self.pools.values()]
+        if len(set(pool_paths)) != len(pool_paths):
+            raise ValueError('pool files must be distinct')
+        if self.path in pool_paths:
+            raise ValueError('coordination file must differ from pool files')
+        if not all(os.path.exists(p) for p in pool_paths):
+            raise ValueError('unknown pool file')
+        self._pool_paths = dict(zip(self.pools, pool_paths))
+        self._lock_path = self.path + '.lock'
+        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS fed_pools (name TEXT PRIMARY KEY, path TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS fed_jobs '
+                       '(job TEXT PRIMARY KEY, members TEXT, spread INTEGER, placement TEXT)')
+            stored = dict(db.execute('SELECT name, path FROM fed_pools'))
+            requested = {name: self._pool_paths[name] for name in self.pools}
+            if stored and stored != requested:
+                raise ValueError('coordination file belongs to a different pool set')
+            if not stored:
+                db.executemany('INSERT INTO fed_pools VALUES (?,?)', sorted(requested.items()))
+        for name, sched in self.pools.items():
+            with closing(sqlite3.connect(sched.path, timeout=3)) as db, db:
+                db.execute('CREATE TABLE IF NOT EXISTS fed_occupancy (job TEXT, member TEXT, '
+                           'worker TEXT, slots INTEGER, coord TEXT, state TEXT, '
+                           'PRIMARY KEY(job,member))')
+                db.execute('CREATE TABLE IF NOT EXISTS fed_pool_owner '
+                           '(id INTEGER PRIMARY KEY CHECK(id=1), coord TEXT)')
+                owner = db.execute('SELECT coord FROM fed_pool_owner WHERE id=1').fetchone()
+                if owner and owner[0] != self.path:
+                    raise ValueError('pool already belongs to another federation')
+                if not owner:
+                    db.execute('INSERT INTO fed_pool_owner VALUES (1,?)', (self.path,))
+            self._ensure_rollback_journal(sched.path)
+        self._ensure_rollback_journal(self.path)
+
+    @staticmethod
+    def _ensure_rollback_journal(path):
+        # Multi-database atomic commit requires rollback-journal mode.
+        with closing(sqlite3.connect(path, timeout=3)) as db:
+            try:
+                db.execute('PRAGMA journal_mode=DELETE')
+            except sqlite3.OperationalError:
+                pass
+
+    @contextmanager
+    def _locked(self, blocking=True):
+        with closing(open(self._lock_path, 'a+')) as handle:
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            try:
+                fcntl.flock(handle.fileno(), flags)
+            except BlockingIOError:
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    # ---------------------------------------------------------------- snapshots
+    @staticmethod
+    def _pool_usage(conn):
+        catalog = {name: (rack, slots) for name, rack, slots in
+                   conn.execute('SELECT name, rack, slots FROM workers')}
+        local = {worker: slots for worker, slots in
+                 conn.execute('SELECT worker, SUM(slots) FROM placements GROUP BY worker')}
+        fed = {worker: slots for worker, slots in
+               conn.execute('SELECT worker, SUM(slots) FROM fed_occupancy GROUP BY worker')}
+        free = {name: catalog[name][1] - local.get(name, 0) - fed.get(name, 0) for name in catalog}
+        all_drains = {row[0] for row in conn.execute('SELECT worker FROM drains')}
+        active = conn.execute("SELECT 1 FROM drains WHERE state='draining'").fetchone() is not None
+        guard_row = conn.execute('SELECT spread, members FROM guards WHERE id=1').fetchone()
+        guard = None
+        if guard_row:
+            spread, raw = guard_row
+            guard_members = tuple(Member(m['name'], m['slots'], tuple(m['eligible']))
+                                  for m in json.loads(raw))
+            guard = (bool(spread), guard_members)
+        return {'catalog': catalog, 'free': free, 'drains': all_drains,
+                'draining': active, 'guard': guard}
+
+    def _snapshot(self):
+        snaps = {}
+        for name, sched in self.pools.items():
+            with closing(sqlite3.connect(sched.path, timeout=3)) as db:
+                snaps[name] = self._pool_usage(db)
+        return snaps
+
+    def _has_pending(self):
+        for sched in self.pools.values():
+            with closing(sqlite3.connect(sched.path, timeout=3)) as db:
+                if db.execute("SELECT 1 FROM fed_occupancy WHERE coord=? AND state!='ready' LIMIT 1",
+                              (self.path,)).fetchone():
+                    return True
+        return False
+
+    # ----------------------------------------------------------------- reserve
+    @staticmethod
+    def _validate(job, members, spread, checkpoint):
+        members = tuple(members)
+        if (not isinstance(job, str) or not job or not 1 <= len(members) <= 12
+                or len({m.name for m in members}) != len(members)
+                or any(not isinstance(m, FederatedMember) or not isinstance(m.name, str) or not m.name
+                       or type(m.slots) is not int or not 1 <= m.slots <= 1024 for m in members)
+                or not isinstance(spread, bool)
+                or (checkpoint is not None and not callable(checkpoint))):
+            raise ValueError('invalid federated gang')
+        for member in members:
+            if not isinstance(member.eligible, (tuple, list)):
+                raise ValueError('invalid federated eligibility')
+            for item in member.eligible:
+                if (not isinstance(item, (tuple, list)) or len(item) != 2
+                        or not isinstance(item[0], str) or not isinstance(item[1], str)):
+                    raise ValueError('invalid federated eligibility')
+        return members
+
+    def reserve(self, job, members, *, spread=False, checkpoint=None):
+        members = self._validate(job, members, spread, checkpoint)
+        with self._locked():
+            if self._has_pending():
+                raise FederationConflict('a previous cross-pool change must be recovered first')
+            snaps = self._snapshot()
+            for member in members:
+                for pool, worker in member.eligible:
+                    if pool not in snaps or worker not in snaps[pool]['catalog']:
+                        raise ValueError('eligible worker is outside the pool catalog')
+            with closing(sqlite3.connect(self.path, timeout=3)) as db:
+                if db.execute('SELECT 1 FROM fed_jobs WHERE job=?', (job,)).fetchone():
+                    raise ValueError('job already reserved')
+                count = db.execute('SELECT COUNT(*) FROM fed_jobs').fetchone()[0]
+                if count >= self.MAX_JOBS:
+                    raise ValueError('cross-pool job limit reached')
+            budget = _Budget()
+            layout = self._select(members, spread, snaps, budget)
+            pools_used = sorted({pool for pool, _ in layout.values()})
+            per_pool = {pool: [] for pool in pools_used}
+            member_by_name = {m.name: m for m in members}
+            for name, (pool, worker) in layout.items():
+                per_pool[pool].append((name, worker, member_by_name[name].slots))
+            try:
+                for index, pool in enumerate(pools_used):
+                    outcome = self._stage_pool(pool, job, per_pool[pool], budget)
+                    if outcome != 'ok':
+                        if outcome == 'guard':
+                            raise GuardBlocked('guard blocked by cross-pool reservation')
+                        raise NoPlacement('no complete layout fits')
+                    if index == 0 and checkpoint is not None:
+                        checkpoint()
+                self._publish_reserve(job, members, spread, layout, per_pool, pools_used, budget)
+            except BaseException:
+                self._drop_preparing(job)
+                raise
+            return {name: (pool, worker) for name, (pool, worker) in layout.items()}
+
+    def _select(self, members, spread, snaps, budget):
+        available = {}
+        for pool, snap in snaps.items():
+            if snap['draining']:
+                continue
+            for worker, (rack, _) in snap['catalog'].items():
+                if worker in snap['drains']:
+                    continue
+                free = snap['free'].get(worker, 0)
+                if free > 0:
+                    available[(pool, worker)] = (rack, free)
+        candidates = {}
+        for member in members:
+            options, seen = [], set()
+            for pool, worker in (member.eligible or sorted(available)):
+                key = (pool, worker)
+                if key in seen or key not in available or available[key][1] < member.slots:
+                    continue
+                seen.add(key)
+                options.append((key, available[key][0]))
+            candidates[member.name] = options
+        ordered = sorted(members, key=lambda m: (len(candidates[m.name]), -m.slots, m.name))
+        free = {key: value[1] for key, value in available.items()}
+        racks, assign = set(), {}
+        physical, guard_blocked = [False], [False]
+
+        def guard_ok(used_pools):
+            for pool in used_pools:
+                snap = snaps[pool]
+                if snap['guard'] is None:
+                    continue
+                guard_spread, guard_members = snap['guard']
+                pool_free = {worker: free.get((pool, worker), 0) for worker in snap['catalog']}
+                if not _guard_fits(snap['catalog'], pool_free, guard_members, guard_spread, budget):
+                    return False
+            return True
+
+        def search(index):
+            if index == len(ordered):
+                used = {pool for (pool, _) in assign.values()}
+                if len(used) < 2:
+                    return None
+                physical[0] = True
+                if not guard_ok(used):
+                    guard_blocked[0] = True
+                    return None
+                return dict(assign)
+            member = ordered[index]
+            for (pool, worker), rack in candidates[member.name]:
+                budget.tick()
+                if free[(pool, worker)] < member.slots or (spread and (pool, rack) in racks):
+                    continue
+                free[(pool, worker)] -= member.slots
+                assign[member.name] = (pool, worker)
+                if spread:
+                    racks.add((pool, rack))
+                found = search(index + 1)
+                if found is not None:
+                    return found
+                if spread:
+                    racks.remove((pool, rack))
+                free[(pool, worker)] += member.slots
+                del assign[member.name]
+            return None
+
+        result = search(0)
+        if result is None:
+            if physical[0] and guard_blocked[0]:
+                raise GuardBlocked('guard blocked by cross-pool reservation')
+            raise NoPlacement('no complete layout fits')
+        return result
+
+    def _stage_pool(self, pool, job, items, budget):
+        path = self._pool_paths[pool]
+        conn = sqlite3.connect(path, timeout=3, isolation_level=None)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            snap = self._pool_usage(conn)
+            if snap['draining']:
+                conn.execute('ROLLBACK')
+                return 'capacity'
+            free = dict(snap['free'])
+            for _, worker, slots in items:
+                if worker in snap['drains'] or free.get(worker, 0) < slots:
+                    conn.execute('ROLLBACK')
+                    return 'capacity'
+                free[worker] -= slots
+            if snap['guard'] is not None:
+                if not _guard_fits(snap['catalog'], free, snap['guard'][1],
+                                   snap['guard'][0], budget):
+                    conn.execute('ROLLBACK')
+                    return 'guard'
+            for member, worker, slots in items:
+                conn.execute('INSERT INTO fed_occupancy VALUES (?,?,?,?,?,?)',
+                             (job, member, worker, slots, self.path, 'preparing'))
+            conn.execute('COMMIT')
+            return 'ok'
+        except BaseException:
+            try:
+                conn.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _attached(self):
+        conn = sqlite3.connect(self.path, timeout=3, isolation_level=None)
+        aliases = {}
+        for index, name in enumerate(self.pools):
+            alias = f'pool_{index}'
+            conn.execute(f'ATTACH DATABASE ? AS {alias}', (self._pool_paths[name],))
+            aliases[name] = alias
+        return conn, aliases
+
+    def _publish_reserve(self, job, members, spread, layout, per_pool, pools_used, budget):
+        conn, aliases = self._attached()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            for pool in pools_used:
+                alias = aliases[pool]
+                # Touch our held rows first: this acquires the pool's write lock,
+                # so the verification below cannot race a local allocator.
+                changed = conn.execute(
+                    f"UPDATE {alias}.fed_occupancy SET state='ready' "
+                    "WHERE job=? AND coord=? AND state='preparing'", (job, self.path)).rowcount
+                if changed != len(per_pool[pool]):
+                    conn.execute('ROLLBACK')
+                    self._drop_preparing(job)
+                    raise NoPlacement('no complete layout fits')
+                snap = self._pool_usage_alias(conn, alias)
+                # ``snap['free']`` already excludes our just-published rows: it is the
+                # capacity the pool would have left for others.  Reconstruct the
+                # pre-reservation view to confirm capacity was not oversubscribed.
+                after = dict(snap['free'])
+                prior = dict(after)
+                for _, worker, slots in per_pool[pool]:
+                    prior[worker] = prior.get(worker, 0) + slots
+                for _, worker, slots in per_pool[pool]:
+                    if prior.get(worker, 0) < slots or worker in snap['drains']:
+                        conn.execute('ROLLBACK')
+                        self._drop_preparing(job)
+                        raise NoPlacement('no complete layout fits')
+                if snap['guard'] is not None:
+                    # The guard must still be claimable with only the capacity this
+                    # reservation leaves behind.
+                    if not _guard_fits(snap['catalog'], after, snap['guard'][1],
+                                      snap['guard'][0], budget):
+                        conn.execute('ROLLBACK')
+                        self._drop_preparing(job)
+                        raise GuardBlocked('guard blocked by cross-pool reservation')
+            placement = {name: [pool, worker] for name, (pool, worker) in layout.items()}
+            conn.execute('INSERT INTO fed_jobs VALUES (?,?,?,?)',
+                         (job, json.dumps([{'name': m.name, 'slots': m.slots,
+                                            'eligible': [list(e) for e in m.eligible]}
+                                           for m in members]),
+                          int(spread), json.dumps(placement)))
+            conn.execute('COMMIT')
+        except BaseException:
+            try:
+                conn.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _pool_usage_alias(conn, alias):
+        catalog = {name: (rack, slots) for name, rack, slots in
+                   conn.execute(f'SELECT name, rack, slots FROM {alias}.workers')}
+        local = {worker: slots for worker, slots in
+                 conn.execute(f'SELECT worker, SUM(slots) FROM {alias}.placements GROUP BY worker')}
+        fed = {worker: slots for worker, slots in
+               conn.execute(f'SELECT worker, SUM(slots) FROM {alias}.fed_occupancy GROUP BY worker')}
+        free = {name: catalog[name][1] - local.get(name, 0) - fed.get(name, 0) for name in catalog}
+        drains = {row[0] for row in conn.execute(f'SELECT worker FROM {alias}.drains')}
+        guard_row = conn.execute(f'SELECT spread, members FROM {alias}.guards WHERE id=1').fetchone()
+        guard = None
+        if guard_row:
+            spread, raw = guard_row
+            guard = (bool(spread), tuple(Member(m['name'], m['slots'], tuple(m['eligible']))
+                                         for m in json.loads(raw)))
+        return {'catalog': catalog, 'free': free, 'drains': drains, 'guard': guard}
+
+    def _drop_preparing(self, job):
+        for sched in self.pools.values():
+            with closing(sqlite3.connect(sched.path, timeout=3)) as db, db:
+                db.execute("DELETE FROM fed_occupancy WHERE job=? AND coord=? AND state!='ready'",
+                           (job, self.path))
+
+    # ------------------------------------------------------------ reads/release
+    def placement(self, job):
+        with closing(sqlite3.connect(self.path, timeout=3)) as db:
+            row = db.execute('SELECT placement FROM fed_jobs WHERE job=?', (job,)).fetchone()
+        if not row:
+            return {}
+        return {name: (pool, worker) for name, (pool, worker) in json.loads(row[0]).items()}
+
+    def release(self, job):
+        if not isinstance(job, str) or not job:
+            raise ValueError('invalid job')
+        with self._locked():
+            if self._has_pending():
+                raise FederationConflict('a previous cross-pool change must be recovered first')
+            with closing(sqlite3.connect(self.path, timeout=3)) as db:
+                row = db.execute('SELECT placement FROM fed_jobs WHERE job=?', (job,)).fetchone()
+            if not row:
+                return 0
+            count = len(json.loads(row[0]))
+            conn, aliases = self._attached()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                conn.execute('DELETE FROM fed_jobs WHERE job=?', (job,))
+                for alias in aliases.values():
+                    conn.execute(f'DELETE FROM {alias}.fed_occupancy WHERE job=? AND coord=?',
+                                 (job, self.path))
+                conn.execute('COMMIT')
+            except BaseException:
+                try:
+                    conn.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+            return count
+
+    # ---------------------------------------------------------------- recovery
+    def recover(self):
+        with self._locked():
+            # Re-open every database so SQLite rolls back any interrupted multi-db
+            # commit from its hot journal before we inspect or clean anything.
+            for sched in self.pools.values():
+                with closing(sqlite3.connect(sched.path, timeout=3)) as db:
+                    db.execute('BEGIN')
+                    db.execute('ROLLBACK')
+            with closing(sqlite3.connect(self.path, timeout=3)) as db:
+                db.execute('BEGIN')
+                db.execute('ROLLBACK')
+            # A committed result must survive; anything still preparing is undone.
+            with closing(sqlite3.connect(self.path, timeout=3)) as db:
+                committed = {row[0] for row in db.execute('SELECT job FROM fed_jobs')}
+            for sched in self.pools.values():
+                with closing(sqlite3.connect(sched.path, timeout=3)) as db, db:
+                    db.execute("DELETE FROM fed_occupancy WHERE coord=? AND state!='ready'",
+                               (self.path,))
+                    # Defensive cleanup of a torn multi-database commit: a ready
+                    # row whose job never landed in the coordination database.
+                    orphans = [row[0] for row in db.execute(
+                        "SELECT job FROM fed_occupancy WHERE coord=? AND state='ready'",
+                        (self.path,)) if row[0] not in committed]
+                    for orphan in orphans:
+                        db.execute('DELETE FROM fed_occupancy WHERE coord=? AND job=?',
+                                   (self.path, orphan))
+        return None

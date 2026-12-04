@@ -461,3 +461,474 @@ class LegacyLibraryTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# ============================================================= guard / federation
+import os
+import subprocess
+import sys
+
+from gang import (FederatedMember, Federation, FederationConflict, GuardBlocked,
+                  SearchBudgetExhausted)
+
+
+def make_pools(temp):
+    east = Scheduler(Path(temp) / 'east.db',
+                     (Worker('e1', 'r1', 2), Worker('e2', 'r2', 2)))
+    west = Scheduler(Path(temp) / 'west.db', (Worker('w1', 'r1', 2),))
+    return east, west
+
+
+FLEET_GUARD = (Member('signal', 2, ('a', 'b')), Member('router', 1, ('b',)))
+SIGNAL_GUARD = (Member('signal', 2, ('e1', 'e2')), Member('router', 1, ('e2',)))
+
+
+class GuardSpecTests(unittest.TestCase):
+    def _scheduler(self, temp):
+        return Scheduler(Path(temp) / 'fleet.db', FLEET)
+
+    def test_set_clear_and_replace_spec(self):
+        with TemporaryDirectory() as temp:
+            scheduler = self._scheduler(temp)
+            self.assertIsNone(scheduler.set_guard(FLEET_GUARD, spread=True))
+            self.assertIsNone(scheduler.set_guard((Member('solo', 1, ('a',)),)))
+            self.assertIsNone(scheduler.set_guard(None))
+            # No guard -> the original plain path behaves as before.
+            self.assertEqual(scheduler.reserve('j', (Member('m', 1, ('a',)),)), {'m': 'a'})
+
+    def test_unplaceable_spec_raises_and_keeps_old_spec(self):
+        with TemporaryDirectory() as temp:
+            scheduler = self._scheduler(temp)
+            scheduler.set_guard(FLEET_GUARD, spread=True)
+            with self.assertRaises(NoPlacement):
+                scheduler.set_guard((Member('big', 9),))
+            # The original spec (signal 2 -> a|b, router 1 -> b, spread) is still enforced.
+            with self.assertRaises(GuardBlocked):
+                scheduler.reserve('eat', (Member('m', 2, ('a', 'b')),))
+
+    def test_invalid_spec_raises_value_error(self):
+        with TemporaryDirectory() as temp:
+            scheduler = self._scheduler(temp)
+            with self.assertRaises(ValueError):
+                scheduler.set_guard((Member('x', 1), Member('x', 1)))
+            with self.assertRaises(ValueError):
+                scheduler.set_guard((Member('x', 0),))
+            with self.assertRaises(ValueError):
+                scheduler.set_guard((Member('x', 1, ('zzz',)),))
+            self.assertEqual(scheduler.placement('j'), {})
+
+    def test_guard_survives_reopen(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'fleet.db'
+            scheduler = Scheduler(path, FLEET)
+            scheduler.set_guard(FLEET_GUARD, spread=True)
+            reopened = Scheduler(path, FLEET)
+            with self.assertRaises(GuardBlocked):
+                reopened.reserve('eat', (Member('m', 2, ('a', 'b')),))
+
+    def test_claim_guard_returns_layout_and_consumes_spec(self):
+        with TemporaryDirectory() as temp:
+            scheduler = self._scheduler(temp)
+            scheduler.set_guard(FLEET_GUARD, spread=True)
+            claimed = scheduler.claim_guard('emergency')
+            self.assertEqual(set(claimed), {'signal', 'router'})
+            self.assertEqual(scheduler.placement('emergency'), claimed)
+            with self.assertRaises(ValueError):
+                scheduler.claim_guard('emergency')        # duplicate
+            with self.assertRaises(ValueError):
+                scheduler.claim_guard('again')            # consumed
+            self.assertEqual(scheduler.release('emergency'), 2)
+
+    def test_claim_without_spec_and_invalid_job(self):
+        with TemporaryDirectory() as temp:
+            scheduler = self._scheduler(temp)
+            with self.assertRaises(ValueError):
+                scheduler.claim_guard('nope')
+            scheduler.set_guard(FLEET_GUARD)
+            with self.assertRaises(ValueError):
+                scheduler.claim_guard('')
+
+    def test_claim_leaves_no_partial_layout_when_it_fails(self):
+        workers = (Worker('a', 'r1', 2), Worker('b', 'r2', 2))
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'fleet.db'
+            scheduler = Scheduler(path, workers)
+            scheduler.set_guard((Member('s', 2, ('a',)),))
+            # A legacy row occupies one of the only two slots the guard needs.
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("INSERT INTO placements VALUES ('raw','x','a',1)")
+                db.execute("INSERT INTO copies (job,member,worker,slots,role) "
+                           "VALUES ('raw','x','a',1,'live')")
+            with self.assertRaises(NoPlacement):
+                scheduler.claim_guard('boom')
+            self.assertEqual(scheduler.placement('boom'), {})
+            self.assertEqual(scheduler.placement('raw'), {'x': 'a'})
+
+
+class GuardAdmissionTests(unittest.TestCase):
+    def test_normal_job_must_preserve_guard_layout(self):
+        workers = (Worker('e1', 'r1', 2), Worker('e2', 'r2', 2))
+        with TemporaryDirectory() as temp:
+            scheduler = Scheduler(Path(temp) / 'fleet.db', workers)
+            scheduler.set_guard(SIGNAL_GUARD, spread=True)
+            # m fits only on e2 with 1 slot; that still leaves the whole guard layout.
+            self.assertEqual(scheduler.reserve('ok', (Member('m', 1, ('e2',)),)), {'m': 'e2'})
+            self.assertEqual(set(scheduler.claim_guard('em')), {'signal', 'router'})
+
+    def test_all_layouts_breaking_guard_raise_guard_blocked(self):
+        workers = (Worker('e1', 'r1', 2), Worker('e2', 'r2', 2))
+        with TemporaryDirectory() as temp:
+            scheduler = Scheduler(Path(temp) / 'fleet.db', workers)
+            scheduler.set_guard(SIGNAL_GUARD, spread=True)
+            # A 2-slot member can only fit e1 or e2; either way the guard
+            # (which needs all of e1 and one slot of e2, spread) is broken.
+            with self.assertRaises(GuardBlocked):
+                scheduler.reserve('eat', (Member('m', 2, ('e1', 'e2')),))
+            self.assertEqual(scheduler.placement('eat'), {})
+            self.assertEqual(set(scheduler.claim_guard('em')), {'signal', 'router'})
+
+    def test_guard_blocked_is_no_placement(self):
+        self.assertTrue(issubclass(GuardBlocked, NoPlacement))
+
+    def test_budget_exhaustion_surfaces_separately(self):
+        self.assertTrue(issubclass(SearchBudgetExhausted, NoPlacement))
+
+
+EAST_WORKERS = (Worker('e1', 'r1', 2), Worker('e2', 'r2', 2))
+WEST_WORKERS = (Worker('w1', 'r1', 2),)
+BURST_NARROW = (FederatedMember('compute', 1, (('east', 'e1'),)),
+                FederatedMember('feed', 1, (('west', 'w1'),)))
+BURST_WIDE = (FederatedMember('compute', 1, (('east', 'e1'), ('east', 'e2'))),
+              FederatedMember('feed', 1, (('west', 'w1'),)))
+
+
+def build_federation(temp):
+    east = Scheduler(Path(temp) / 'east.db', EAST_WORKERS)
+    west = Scheduler(Path(temp) / 'west.db', WEST_WORKERS)
+    fed = Federation(Path(temp) / 'coord.db', {'east': east, 'west': west})
+    return east, west, fed
+
+
+class FederationAcceptanceTests(unittest.TestCase):
+    def test_guard_changes_cross_pool_admission(self):
+        with TemporaryDirectory() as temp:
+            east, west, fed = build_federation(temp)
+            # 1. Before a guard exists the narrow burst is admissible.
+            first = fed.reserve('burst', BURST_NARROW, spread=True)
+            self.assertEqual(first, {'compute': ('east', 'e1'), 'feed': ('west', 'w1')})
+            self.assertEqual(fed.release('burst'), 2)
+            self.assertEqual(fed.placement('burst'), {})
+            # 2. Install the guard and the same request breaks it in east.
+            east.set_guard(SIGNAL_GUARD, spread=True)
+            with self.assertRaises(GuardBlocked):
+                fed.reserve('burst', BURST_NARROW, spread=True)
+            self.assertEqual(fed.placement('burst'), {})
+            self.assertEqual(east.placement('burst'), {})
+            self.assertEqual(west.placement('burst'), {})
+            # 3. Widening compute to e2 gives the guard room again.
+            admitted = fed.reserve('burst', BURST_WIDE, spread=True)
+            self.assertEqual(admitted['compute'][0], 'east')
+            self.assertEqual(admitted['feed'], ('west', 'w1'))
+            # 4. The emergency spec can still be claimed afterwards.
+            self.assertEqual(set(east.claim_guard('emergency')), {'signal', 'router'})
+            # 5. The guard has been consumed by the claim above.
+            with self.assertRaises(ValueError):
+                east.claim_guard('nothing')
+            self.assertEqual(fed.release('burst'), 2)
+
+    def test_single_pool_normal_job_respects_guard(self):
+        with TemporaryDirectory() as temp:
+            east, _, _ = build_federation(temp)
+            east.set_guard(SIGNAL_GUARD, spread=True)
+            with self.assertRaises(GuardBlocked):
+                east.reserve('solo', (Member('m', 2, ('e1', 'e2')),))
+            self.assertEqual(east.placement('solo'), {})
+
+    def test_identity_is_independent_of_local_jobs(self):
+        with TemporaryDirectory() as temp:
+            east, west, fed = build_federation(temp)
+            fed.reserve('shared', BURST_WIDE)
+            east.reserve('shared', (Member('x', 1, ('e2',)),))
+            self.assertEqual(east.placement('shared'), {'x': 'e2'})
+            self.assertEqual(fed.placement('shared'),
+                             {'compute': ('east', 'e1'), 'feed': ('west', 'w1')})
+            self.assertEqual(fed.release('shared'), 2)
+            self.assertEqual(east.placement('shared'), {'x': 'e2'})
+
+    def test_release_returns_pool_capacity(self):
+        with TemporaryDirectory() as temp:
+            east, west, fed = build_federation(temp)
+            fed.reserve('burst', BURST_WIDE)
+            # w1 is full of the federated feed member.
+            with self.assertRaises(NoPlacement):
+                west.reserve('big', (Member('m', 2, ('w1',)),))
+            fed.release('burst')
+            self.assertEqual(west.reserve('big', (Member('m', 2, ('w1',)),)), {'m': 'w1'})
+
+    def test_drain_conflicts_with_guard_and_federation(self):
+        with TemporaryDirectory() as temp:
+            east, west, fed = build_federation(temp)
+            east.set_guard(SIGNAL_GUARD, spread=True)
+            with self.assertRaises(DrainConflict):
+                east.begin_drain('e2', {})
+            east.set_guard(None)
+            fed.reserve('burst', BURST_WIDE)
+            with self.assertRaises(DrainConflict):
+                east.begin_drain('e2', {})
+            fed.release('burst')
+            self.assertIsNone(east.begin_drain('e2', {}))
+
+    def test_validation_and_limits(self):
+        with TemporaryDirectory() as temp:
+            east, west, fed = build_federation(temp)
+            with self.assertRaises(ValueError):
+                Federation(Path(temp) / 'coord.db', {'east': east})       # one pool
+            with self.assertRaises(ValueError):
+                fed.reserve('dup', (FederatedMember('a', 1), FederatedMember('a', 1)))
+            with self.assertRaises(ValueError):
+                fed.reserve('out', (FederatedMember('a', 1, (('nowhere', 'x'),)),))
+            with self.assertRaises(ValueError):
+                fed.reserve('out2', (FederatedMember('a', 1, (('east', 'zz'),)),))
+            # Only east used -> not a cross-pool layout.
+            with self.assertRaises(NoPlacement):
+                fed.reserve('one', (FederatedMember('a', 1, (('east', 'e1'),)),
+                                    FederatedMember('b', 1, (('east', 'e2'),))))
+
+    def test_pool_belongs_to_one_federation(self):
+        with TemporaryDirectory() as temp:
+            east, west, fed = build_federation(temp)
+            with self.assertRaises(ValueError):
+                Federation(Path(temp) / 'other.db', {'east': east, 'west': west})
+            with self.assertRaises(ValueError):
+                Federation(Path(temp) / 'coord.db', {'east': east, 'west': east})
+
+
+class FederationRecoveryTests(unittest.TestCase):
+    def test_checkpoint_error_rolls_back_without_recovery(self):
+        with TemporaryDirectory() as temp:
+            east, west, fed = build_federation(temp)
+            east.set_guard(SIGNAL_GUARD, spread=True)
+
+            def boom():
+                raise RuntimeError('injected')
+
+            with self.assertRaises(RuntimeError):
+                fed.reserve('burst', BURST_WIDE, checkpoint=boom)
+            self.assertEqual(fed.placement('burst'), {})
+            # The preparation rows are already gone: both pools accept local jobs.
+            self.assertEqual(west.reserve('after-w', (Member('q', 1, ('w1',)),)),
+                             {'q': 'w1'})
+            # The untouched east keeps its guard claimable.
+            self.assertEqual(set(east.claim_guard('em')), {'signal', 'router'})
+
+    def test_process_exit_at_checkpoint_and_recover(self):
+        with TemporaryDirectory() as temp:
+            script = Path(temp) / 'child.py'
+            script.write_text(
+                'import os, sys\n'
+                'sys.path.insert(0, %r)\n'
+                'from pathlib import Path\n'
+                'from gang import FederatedMember, Federation, Scheduler, Worker\n'
+                'temp = sys.argv[1]\n'
+                'east = Scheduler(Path(temp) / "east.db", '
+                '(Worker("e1","r1",2), Worker("e2","r2",2)))\n'
+                'west = Scheduler(Path(temp) / "west.db", (Worker("w1","r1",2),))\n'
+                'fed = Federation(Path(temp) / "coord.db", {"east": east, "west": west})\n'
+                'members = (FederatedMember("compute",1,((\"east\",\"e1\"), '
+                '(\"east\",\"e2\"))), FederatedMember("feed",1,((\"west\",\"w1\"),)))\n'
+                'def checkpoint():\n'
+                '    os._exit(17)\n'
+                'fed.reserve("burst", members, spread=True, checkpoint=checkpoint)\n'
+                % str(Path(__file__).resolve().parent))
+            east, west, fed = build_federation(temp)
+            east.set_guard(SIGNAL_GUARD, spread=True)
+            west.reserve('keep', (Member('k', 1, ('w1',)),))
+            result = subprocess.run([sys.executable, '-B', str(script), temp],
+                                    capture_output=True)
+            self.assertEqual(result.returncode, 17, result.stderr)
+            # Reopen after the crash: no half burst is visible.
+            east2 = Scheduler(Path(temp) / 'east.db', EAST_WORKERS)
+            west2 = Scheduler(Path(temp) / 'west.db', WEST_WORKERS)
+            fed2 = Federation(Path(temp) / 'coord.db', {'east': east2, 'west': west2})
+            self.assertEqual(fed2.placement('burst'), {})
+            self.assertEqual(west2.placement('keep'), {'k': 'w1'})
+            # The prepared slot on e1 is still counted: a 2-slot job there must fail.
+            with self.assertRaises(NoPlacement):
+                east2.reserve('probe', (Member('q', 2, ('e1',)),))
+            self.assertIsNone(fed2.recover())
+            # The prepared slot on e1 is reusable: an ordinary east job admitted
+            # there would otherwise break the guard, so it must land on e2.
+            self.assertEqual(east2.reserve('eprobe', (Member('q', 1, ('e1', 'e2')),)),
+                             {'q': 'e2'})
+            self.assertEqual(east2.release('eprobe'), 1)
+            # The guard spec is still claimable after recovery.
+            self.assertEqual(set(east2.claim_guard('em')), {'signal', 'router'})
+            # West releases its pre-existing local job and takes a full-pool one.
+            self.assertEqual(west2.release('keep'), 1)
+            self.assertEqual(west2.reserve('probe', (Member('q', 2, ('w1',)),)),
+                             {'q': 'w1'})
+            self.assertEqual(west2.placement('keep'), {})
+            # A full reserve/release cycle returns both pools' capacity.
+            self.assertEqual(west2.release('probe'), 1)
+            again = fed2.reserve('burst', BURST_WIDE, spread=True)
+            self.assertEqual(fed2.release('burst'), len(again))
+            self.assertIsNone(fed2.recover())      # idempotent
+
+
+class DemoIntegrationTests(unittest.TestCase):
+    def test_federation_demo_runs(self):
+        import federation_demo
+        with TemporaryDirectory() as temp:
+            out = federation_demo.exercise(Path(temp) / 'coord.db')
+        self.assertTrue(out['blocked'])
+        self.assertEqual(out['half'], {})
+        self.assertEqual(out['recovered'], {'compute': ('east', 'e2'), 'feed': ('west', 'w1')})
+
+
+class FederationPendingTests(unittest.TestCase):
+    def test_untouched_pool_takes_local_work_while_other_prepares(self):
+        with TemporaryDirectory() as temp:
+            east, west, fed = build_federation(temp)
+
+            def stop():
+                raise _Stop()
+
+            with self.assertRaises(_Stop):
+                fed.reserve('burst', BURST_WIDE, spread=True, checkpoint=stop)
+            # The hook raised after east staged its slot; west has no
+            # preparation, so a west-local reservation still works normally.
+            self.assertEqual(west.reserve('wlocal', (Member('q', 2, ('w1',)),)),
+                             {'q': 'w1'})
+            self.assertEqual(fed.placement('burst'), {})
+
+    def test_new_change_requires_recovery_only_after_a_real_crash(self):
+        with TemporaryDirectory() as temp:
+            east, west, fed = build_federation(temp)
+            east.set_guard(SIGNAL_GUARD, spread=True)
+            script = Path(temp) / 'crash.py'
+            script.write_text(
+                'import os, sys\n'
+                'sys.path.insert(0, %r)\n'
+                'from pathlib import Path\n'
+                'from gang import FederatedMember, Federation, Scheduler, Worker\n'
+                't = sys.argv[1]\n'
+                'east = Scheduler(Path(t) / "east.db", '
+                '(Worker("e1","r1",2), Worker("e2","r2",2)))\n'
+                'west = Scheduler(Path(t) / "west.db", (Worker("w1","r1",2),))\n'
+                'fed = Federation(Path(t) / "coord.db", {"east": east, "west": west})\n'
+                'members = (FederatedMember("compute",1,((\"east\",\"e1\"), '
+                '(\"east\",\"e2\"))), FederatedMember("feed",1,((\"west\",\"w1\"),)))\n'
+                'def die():\n'
+                '    os._exit(23)\n'
+                'fed.reserve("burst", members, spread=True, checkpoint=die)\n'
+                % str(Path(__file__).resolve().parent))
+            result = subprocess.run([sys.executable, '-B', str(script), temp],
+                                    capture_output=True)
+            self.assertEqual(result.returncode, 23, result.stderr)
+            east2 = Scheduler(Path(temp) / 'east.db', EAST_WORKERS)
+            west2 = Scheduler(Path(temp) / 'west.db', WEST_WORKERS)
+            fed2 = Federation(Path(temp) / 'coord.db', {'east': east2, 'west': west2})
+            with self.assertRaises(FederationConflict):
+                fed2.reserve('another', BURST_WIDE, spread=True)
+            self.assertIsNone(fed2.recover())
+            admitted = fed2.reserve('another', BURST_WIDE, spread=True)
+            self.assertEqual(fed2.release('another'), len(admitted))
+
+    def test_placement_matches_reserve_and_identity_reused(self):
+        with TemporaryDirectory() as temp:
+            east, west, fed = build_federation(temp)
+            layout = fed.reserve('shared', BURST_WIDE)
+            self.assertEqual(fed.placement('shared'), layout)
+            self.assertTrue(all(isinstance(m, tuple) and len(m) == 2 for m in layout.values()))
+            self.assertEqual(fed.release('shared'), 2)
+            # Same identity may be reserved again once fully released.
+            again = fed.reserve('shared', BURST_WIDE)
+            self.assertEqual(again, layout)
+
+
+class _Stop(Exception):
+    pass
+
+
+class BudgetReportingTests(unittest.TestCase):
+    def test_budget_exhaustion_distinct_from_no_solution(self):
+        import gang
+
+        class TinyBudget(gang._Budget):
+            def __init__(self, limit=1):
+                super().__init__(limit)
+
+        with TemporaryDirectory() as temp:
+            scheduler = Scheduler(Path(temp) / 'fleet.db', FLEET)
+            original = gang._Budget
+            gang._Budget = TinyBudget
+            try:
+                with self.assertRaises(SearchBudgetExhausted):
+                    scheduler.reserve('wide', (Member('a', 1), Member('b', 1), Member('c', 1)))
+            finally:
+                gang._Budget = original
+            self.assertEqual(scheduler.placement('wide'), {})
+            # A truly infeasible request reports plain NoPlacement, not exhaustion.
+            with self.assertRaises(NoPlacement) as caught:
+                scheduler.reserve('huge', (Member('x', 9),))
+            self.assertNotIsInstance(caught.exception, SearchBudgetExhausted)
+
+    def test_cross_pool_budget_covers_the_whole_call(self):
+        import gang
+
+        class TinyBudget(gang._Budget):
+            def __init__(self, limit=1):
+                super().__init__(limit)
+
+        with TemporaryDirectory() as temp:
+            east, west, fed = build_federation(temp)
+            original = gang._Budget
+            gang._Budget = TinyBudget
+            try:
+                with self.assertRaises(SearchBudgetExhausted):
+                    fed.reserve('burst', BURST_WIDE, spread=True)
+            finally:
+                gang._Budget = original
+            self.assertEqual(fed.placement('burst'), {})
+            self.assertEqual(east.placement('burst'), {})
+            self.assertEqual(west.placement('burst'), {})
+
+
+class PreparingSlotAccountingTests(unittest.TestCase):
+    def test_local_allocation_counts_preparing_slots_without_guard(self):
+        with TemporaryDirectory() as temp:
+            alpha = Scheduler(Path(temp) / 'alpha.db', (Worker('a1', 'r1', 3),))
+            beta = Scheduler(Path(temp) / 'beta.db', (Worker('b1', 'r1', 3),))
+            fed = Federation(Path(temp) / 'coord.db', {'alpha': alpha, 'beta': beta})
+            script = Path(temp) / 'crash.py'
+            script.write_text(
+                'import os, sys\n'
+                'sys.path.insert(0, %r)\n'
+                'from pathlib import Path\n'
+                'from gang import FederatedMember, Federation, Scheduler, Worker\n'
+                't = sys.argv[1]\n'
+                'alpha = Scheduler(Path(t) / "alpha.db", (Worker("a1","r1",3),))\n'
+                'beta = Scheduler(Path(t) / "beta.db", (Worker("b1","r1",3),))\n'
+                'fed = Federation(Path(t) / "coord.db", {"alpha": alpha, "beta": beta})\n'
+                'members = (FederatedMember("x",1,(("alpha","a1"),)), '
+                'FederatedMember("y",1,(("beta","b1"),)))\n'
+                'def die():\n'
+                '    os._exit(29)\n'
+                'fed.reserve("span", members, checkpoint=die)\n'
+                % str(Path(__file__).resolve().parent))
+            result = subprocess.run([sys.executable, '-B', str(script), temp],
+                                    capture_output=True)
+            self.assertEqual(result.returncode, 29, result.stderr)
+            reopened_alpha = Scheduler(Path(temp) / 'alpha.db', (Worker('a1', 'r1', 3),))
+            # One preparing slot is held on a1, so only 2 of 3 slots remain.
+            self.assertEqual(reopened_alpha.reserve('two', (Member('m', 2, ('a1',)),)),
+                             {'m': 'a1'})
+            with self.assertRaises(NoPlacement):
+                reopened_alpha.reserve('one-more', (Member('n', 1, ('a1',)),))
+            reopened_alpha.release('two')
+            fed2 = Federation(Path(temp) / 'coord.db', {
+                'alpha': reopened_alpha,
+                'beta': Scheduler(Path(temp) / 'beta.db', (Worker('b1', 'r1', 3),))})
+            self.assertIsNone(fed2.recover())
+            self.assertEqual(reopened_alpha.reserve('three', (Member('m', 3, ('a1',)),)),
+                             {'m': 'a1'})
