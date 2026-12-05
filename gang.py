@@ -55,6 +55,14 @@ class GuardBlocked(NoPlacement):
     """A physical layout exists, but every option breaks the guard spec."""
 
 
+class FabricBlocked(NoPlacement):
+    """A slot layout exists, but no set of link paths can carry the flows."""
+
+
+class FabricConflict(Exception):
+    """A fabric operation conflicts with a pending or unfinished change."""
+
+
 class DrainConflict(Exception):
     """A drain registration, query or acknowledgement is not permitted."""
 
@@ -376,6 +384,8 @@ class Scheduler:
                 raise ValueError('job already reserved')
             if db.execute('SELECT 1 FROM checkpoints WHERE job=? LIMIT 1', (job,)).fetchone():
                 raise CheckpointConflict('job name is held by a checkpoint takeover')
+            if self._fabric_job_exists(db, job):
+                raise ValueError('job already reserved')
             active = db.execute("SELECT worker FROM drains WHERE state='draining'").fetchone()
             if not active:
                 return self._reserve_plain(db, job, members, spread)
@@ -389,10 +399,33 @@ class Scheduler:
             '- COALESCE((SELECT SUM(p.slots) FROM placements p WHERE p.worker=w.name), 0) '
             '- COALESCE((SELECT SUM(f.slots) FROM fed_occupancy f WHERE f.worker=w.name), 0) '
             'FROM workers w ORDER BY w.name').fetchall()
+        fabric = self._fabric_worker_usage(db)
         now = self._now(db)
         peak = self._timeline_peak(db, now)
-        return [(name, rack, -1 if name in blocked else free - peak.get(name, 0))
+        return [(name, rack, -1 if name in blocked else free - fabric.get(name, 0) - peak.get(name, 0))
                 for name, rack, free in rows]
+
+    @staticmethod
+    def _fabric_worker_usage(db):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fabric_jobs'"
+                          ).fetchone():
+            return {}
+        usage = {}
+        for raw in db.execute('SELECT placement, members FROM fabric_jobs'):
+            usage_rows = Scheduler._usage_rows([raw])
+            for worker, slots in usage_rows.items():
+                usage[worker] = usage.get(worker, 0) + slots
+        return usage
+
+    @staticmethod
+    def _usage_rows(rows):
+        usage = {}
+        for raw in rows:
+            placement = json.loads(raw[0])
+            slots = {item['name']: item['slots'] for item in json.loads(raw[1])}
+            for member, worker in placement.items():
+                usage[worker] = usage.get(worker, 0) + slots[member]
+        return usage
 
     def _reserve_plain(self, db, job, members, spread):
         workers = self._free_workers(db)
@@ -609,7 +642,8 @@ class Scheduler:
                 raise TimelineConflict('timed window occupancy must finish before claiming a guard')
             if db.execute("SELECT 1 FROM drains WHERE state='draining' LIMIT 1").fetchone():
                 raise DrainConflict('cannot claim a guard while draining')
-            if db.execute('SELECT 1 FROM placements WHERE job=? LIMIT 1', (job,)).fetchone():
+            if (db.execute('SELECT 1 FROM placements WHERE job=? LIMIT 1', (job,)).fetchone()
+                    or self._fabric_job_exists(db, job)):
                 raise ValueError('job already reserved')
             workers = self._free_workers(db)
             placement = self._solve(workers, guard[1], guard[0], budget=_Budget())
@@ -715,6 +749,8 @@ class Scheduler:
             rows = db.execute('SELECT member, worker, slots FROM placements WHERE job=? '
                               'ORDER BY member', (job,)).fetchall()
             if not rows:
+                if self._fabric_job_exists(db, job):
+                    raise LaunchConflict('a network job cannot join a launch group')
                 raise ValueError('no plain reservation for job')
             if db.execute('SELECT 1 FROM checkpoints WHERE job=? LIMIT 1', (job,)).fetchone():
                 raise CheckpointConflict('a checkpoint takeover cannot use the launch path')
@@ -982,6 +1018,21 @@ class Scheduler:
         return False
 
 
+    @staticmethod
+    def _fabric_job_exists(db, job):
+        """Has a network reservation in the fabric tables taken this name?"""
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fabric_jobs'"
+                          ).fetchone():
+            return False
+        return db.execute('SELECT 1 FROM fabric_jobs WHERE job=?', (job,)).fetchone() is not None
+
+    @staticmethod
+    def _fabric_any(db):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fabric_jobs'"
+                          ).fetchone():
+            return False
+        return db.execute('SELECT 1 FROM fabric_jobs LIMIT 1').fetchone() is not None
+
     # ------------------------------------------------------------------- drains
     def begin_drain(self, worker, profiles):
         if not isinstance(worker, str) or not worker:
@@ -1006,12 +1057,16 @@ class Scheduler:
                 raise DrainConflict('a guard spec must be cleared before draining')
             if db.execute('SELECT 1 FROM fed_occupancy LIMIT 1').fetchone():
                 raise DrainConflict('cross-pool reservations must be released before draining')
+            if self._fabric_any(db):
+                raise DrainConflict('network jobs must be released before draining')
+            registered_jobs = set(profiles)
+            if any(self._fabric_job_exists(db, name) for name in registered_jobs):
+                raise DrainConflict('network jobs cannot join a drain registration')
             if self._has_live_timeline(db, self._now(db)):
                 raise TimelineConflict('timed window occupancy must finish before draining')
             reserved = {(job, member): (host, slots)
                         for job, member, host, slots in db.execute(
                             'SELECT job, member, worker, slots FROM placements')}
-            registered_jobs = set(profiles)
             foreign = {job for (job, member), (host, slots) in reserved.items()
                        if host == worker and job not in registered_jobs}
             if foreign:
@@ -1171,6 +1226,9 @@ class Scheduler:
     # -------------------------------------------------------------------- reads
     def placement(self, job):
         with self._db() as db:
+            if self._fabric_job_exists(db, job):
+                return dict(json.loads(db.execute(
+                    'SELECT placement FROM fabric_jobs WHERE job=?', (job,)).fetchone()[0]))
             if db.execute('SELECT 1 FROM drains LIMIT 1').fetchone():
                 return dict(db.execute(
                     "SELECT member,worker FROM copies WHERE job=? AND role='live'", (job,)))
@@ -1178,6 +1236,8 @@ class Scheduler:
 
     def release(self, job):
         with self._db(write=True) as db:
+            if self._fabric_job_exists(db, job):
+                raise FabricConflict('a network job must be released through fabric.release')
             if db.execute('SELECT 1 FROM checkpoints WHERE job=? LIMIT 1', (job,)).fetchone():
                 raise CheckpointConflict('the checkpoint takeover must forget the job before release')
             if self._launch_blocks_release(db, job):
@@ -1254,6 +1314,8 @@ class Scheduler:
                 raise CheckpointConflict('an evacuating pool cannot take over checkpoints')
             if db.execute('SELECT 1 FROM launches WHERE job=?', (job,)).fetchone():
                 raise CheckpointConflict('a job with a launch record cannot be taken over')
+            if self._fabric_job_exists(db, job):
+                raise CheckpointConflict('a network job cannot be taken over as a checkpoint')
             rows = db.execute('SELECT member, worker, slots FROM placements WHERE job=? '
                               'ORDER BY member', (job,)).fetchall()
             if not rows:
@@ -1474,6 +1536,8 @@ class Scheduler:
                 raise CheckpointConflict('the resume step is not the published step')
             if db.execute('SELECT 1 FROM drains LIMIT 1').fetchone():
                 raise CheckpointConflict('an evacuating pool cannot resume checkpoints')
+            if any(self._fabric_job_exists(db, name) for name in (job,)):
+                raise CheckpointConflict('a network job cannot resume as a checkpoint')
             members = meta['members']
             # Re-reserve the whole group under the current capacity and the old
             # admission rules (eligible sets, spread, timeline peaks and guards).
@@ -1625,6 +1689,7 @@ class Scheduler:
         catalog = {name: (rack, slots)
                    for name, rack, slots in db.execute('SELECT name, rack, slots FROM workers')}
         blocked = {row[0] for row in db.execute('SELECT worker FROM drains')}
+        fabric = self._fabric_worker_usage(db)
         slices = []
         for index in range(len(points) - 1):
             left, right = points[index], points[index + 1]
@@ -1636,7 +1701,8 @@ class Scheduler:
                     used[worker] += slots
             free = {}
             for name, (_, capacity) in catalog.items():
-                free[name] = -1 if name in blocked else capacity - used[name]
+                free[name] = (-1 if name in blocked
+                              else capacity - used[name] - fabric.get(name, 0))
             workers = [(name, catalog[name][0], free[name]) for name in sorted(free)]
             slices.append((left, right, workers, free))
         return slices
@@ -2009,6 +2075,8 @@ class Scheduler:
         extra = {}
         for worker, slots in db.execute('SELECT worker, SUM(slots) FROM fed_occupancy GROUP BY worker'):
             extra[worker] = extra.get(worker, 0) + slots
+        for worker, slots in Scheduler._fabric_worker_usage(db).items():
+            extra[worker] = extra.get(worker, 0) + slots
         return _State(workers, anchors, copies, jobs, drain_worker, extra)
 
 
@@ -2114,7 +2182,12 @@ class Federation:
                  conn.execute('SELECT worker, SUM(slots) FROM placements GROUP BY worker')}
         fed = {worker: slots for worker, slots in
                conn.execute('SELECT worker, SUM(slots) FROM fed_occupancy GROUP BY worker')}
-        free = {name: catalog[name][1] - local.get(name, 0) - fed.get(name, 0) for name in catalog}
+        fabric = {}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fabric_jobs'"
+                        ).fetchone():
+            fabric = Scheduler._usage_rows(conn.execute('SELECT placement, members FROM fabric_jobs'))
+        free = {name: catalog[name][1] - local.get(name, 0) - fed.get(name, 0)
+                - fabric.get(name, 0) for name in catalog}
         all_drains = {row[0] for row in conn.execute('SELECT worker FROM drains')}
         active = conn.execute("SELECT 1 FROM drains WHERE state='draining'").fetchone() is not None
         guard_row = conn.execute('SELECT spread, members FROM guards WHERE id=1').fetchone()
@@ -2375,7 +2448,13 @@ class Federation:
                  conn.execute(f'SELECT worker, SUM(slots) FROM {alias}.placements GROUP BY worker')}
         fed = {worker: slots for worker, slots in
                conn.execute(f'SELECT worker, SUM(slots) FROM {alias}.fed_occupancy GROUP BY worker')}
-        free = {name: catalog[name][1] - local.get(name, 0) - fed.get(name, 0) for name in catalog}
+        fabric = {}
+        if conn.execute(f"SELECT 1 FROM {alias}.sqlite_master WHERE type='table' "
+                        "AND name='fabric_jobs'").fetchone():
+            fabric = Scheduler._usage_rows(conn.execute(
+                f'SELECT placement, members FROM {alias}.fabric_jobs'))
+        free = {name: catalog[name][1] - local.get(name, 0) - fed.get(name, 0)
+                - fabric.get(name, 0) for name in catalog}
         drains = {row[0] for row in conn.execute(f'SELECT worker FROM {alias}.drains')}
         guard_row = conn.execute(f'SELECT spread, members FROM {alias}.guards WHERE id=1').fetchone()
         guard = None
@@ -2456,3 +2535,572 @@ class Federation:
                         db.execute('DELETE FROM fed_occupancy WHERE coord=? AND job=?',
                                    (self.path, orphan))
         return None
+
+
+# ====================================================================== fabric
+class Fabric:
+    """Admit a gang together with rack-link paths for its internal flows.
+
+    One topology is registered per :class:`Scheduler` database.  ``driver`` is
+    the caller's switch adapter; it is the only view of the device the fabric
+    ever consults.  Paths and the entries currently receiving packets are
+    published atomically in the scheduler database, while maintenance keeps a
+    durable pending record so ``recover`` can undo a half-installed relayout.
+    """
+
+    MAX_JOBS = 4
+    MAX_LINKS = 48
+    MAX_TRANSIT = 16
+    MAX_FLOWS = 8
+
+    def __init__(self, scheduler, links, driver):
+        if not isinstance(scheduler, Scheduler):
+            raise ValueError('invalid scheduler')
+        if not os.path.exists(str(scheduler.path)):
+            raise ValueError('unknown scheduler database')
+        for method in ('inspect', 'install', 'select', 'drain', 'remove'):
+            if not callable(getattr(driver, method, None)):
+                raise ValueError('invalid switch driver')
+        self.scheduler = scheduler
+        self.driver = driver
+        self._db_path = os.path.abspath(str(scheduler.path))
+        self._lock_path = self._db_path + '.fabric.lock'
+        with closing(sqlite3.connect(self._db_path, timeout=3)) as db:
+            racks = {row[0] for row in db.execute('SELECT rack FROM workers')}
+        specs = self._validate_links(links, racks)
+        with self._db(write=True) as db:
+            self._create_tables(db)
+            stored = [tuple(row) for row in db.execute(
+                'SELECT name, src, dst, capacity FROM fabric_links ORDER BY name')]
+            initialized = db.execute('SELECT 1 FROM fabric_meta WHERE id=1').fetchone()
+            if initialized:
+                if stored != specs:
+                    raise ValueError('fabric topology differs from the stored one')
+            else:
+                db.executemany('INSERT INTO fabric_links VALUES (?,?,?,?,0)', specs)
+                db.execute('INSERT INTO fabric_meta VALUES (1,1)')
+
+    @staticmethod
+    def _create_tables(db):
+        db.execute('CREATE TABLE IF NOT EXISTS fabric_links '
+                   '(name TEXT PRIMARY KEY, src TEXT, dst TEXT, capacity INTEGER, disabled INTEGER)')
+        db.execute('CREATE TABLE IF NOT EXISTS fabric_meta (id INTEGER PRIMARY KEY CHECK(id=1), '
+                   'version INTEGER)')
+        db.execute('CREATE TABLE IF NOT EXISTS fabric_jobs (job TEXT PRIMARY KEY, members TEXT, '
+                   'spread INTEGER, placement TEXT, flows TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS fabric_pending (id INTEGER PRIMARY KEY CHECK(id=1), '
+                   'record TEXT)')
+
+    @classmethod
+    def _validate_links(cls, links, racks):
+        try:
+            items = list(links)
+        except TypeError:
+            raise ValueError('invalid fabric topology')
+        if len(items) > cls.MAX_LINKS:
+            raise ValueError('too many fabric links')
+        seen, transit, out = set(), set(), []
+        for item in items:
+            if not isinstance(item, (tuple, list)) or len(item) != 4:
+                raise ValueError('invalid fabric link')
+            name, src, dst, capacity = item
+            if (not isinstance(name, str) or not name
+                    or not isinstance(src, str) or not src
+                    or not isinstance(dst, str) or not dst
+                    or type(capacity) is not int or not 1 <= capacity <= 1024
+                    or name in seen):
+                raise ValueError('invalid fabric link')
+            seen.add(name)
+            for node in (src, dst):
+                if node not in racks:
+                    transit.add(node)
+            out.append((name, src, dst, capacity))
+        if len(transit) > cls.MAX_TRANSIT:
+            raise ValueError('too many transit nodes')
+        return sorted(out, key=lambda row: row[0])
+
+    @contextmanager
+    def _db(self, *, write=False):
+        with closing(sqlite3.connect(self._db_path, timeout=3)) as db, db:
+            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            yield db
+
+    @contextmanager
+    def _locked(self):
+        with closing(open(self._lock_path, 'a+')) as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    # --------------------------------------------------------------- admission
+    @staticmethod
+    def _validate_spec(job, members, flows, spread):
+        members = tuple(members)
+        flows = tuple(flows)
+        if (not isinstance(job, str) or not job or not 1 <= len(members) <= 12
+                or len({m.name for m in members}) != len(members)
+                or any(not isinstance(m, Member) or not isinstance(m.name, str) or not m.name
+                       or type(m.slots) is not int or not 1 <= m.slots <= 1024
+                       for m in members)
+                or not isinstance(spread, bool)):
+            raise ValueError('invalid network gang')
+        if not 1 <= len(flows) <= Fabric.MAX_FLOWS:
+            raise ValueError('invalid flows')
+        names = {m.name for m in members}
+        seen = set()
+        checked = []
+        for item in flows:
+            if not isinstance(item, (tuple, list)) or len(item) != 4:
+                raise ValueError('invalid flow')
+            name, src, dst, rate = item
+            if (not isinstance(name, str) or not name or name in seen
+                    or not isinstance(src, str) or not isinstance(dst, str)
+                    or src not in names or dst not in names or src == dst
+                    or type(rate) is not int or not 1 <= rate <= 1024):
+                raise ValueError('invalid flow')
+            seen.add(name)
+            checked.append((name, src, dst, rate))
+        return members, tuple(checked)
+
+    def _graph(self, db):
+        """Adjacency and residual capacities over enabled links only."""
+        usage = {}
+        for raw in db.execute('SELECT flows FROM fabric_jobs'):
+            for flow in json.loads(raw[0]):
+                for link in flow['path']:
+                    usage[link] = usage.get(link, 0) + flow['rate']
+        adj, residual = {}, {}
+        for name, src, dst, capacity, disabled in db.execute(
+                'SELECT name, src, dst, capacity, disabled FROM fabric_links ORDER BY name'):
+            if disabled:
+                continue
+            adj.setdefault(src, []).append((name, dst))
+            residual[name] = capacity - usage.get(name, 0)
+        for node in adj:
+            adj[node].sort()
+        return adj, residual
+
+    def _routes(self, adj, src, dst, budget, limit=256):
+        """The first few simple source-to-destination paths, counting each edge.
+
+        Every edge considered costs one unit of the shared budget.  The walk is
+        depth-first in link-name order and stops early once ``limit`` paths are
+        known, which keeps wide topologies from exhausting the budget while still
+        leaving room to pick a different route when capacities conflict.
+        """
+        if src == dst:
+            return [()]
+        found = []
+
+        def walk(node, path, seen):
+            for link, nxt in adj.get(node, ()):
+                if len(found) >= limit:
+                    return
+                if nxt in seen:
+                    continue
+                budget.tick()
+                extended = path + (link,)
+                if nxt == dst:
+                    found.append(extended)
+                else:
+                    walk(nxt, extended, seen | {nxt})
+
+        walk(src, (), {src})
+        return found
+
+    def _assign_flows(self, specs, adj, residual, budget):
+        """Choose a path for every flow without exceeding link capacities."""
+        ordered = sorted(specs, key=lambda spec: (-spec[1], str(spec[0])))
+        cache = {}
+
+        def candidates(src, dst):
+            key = (src, dst)
+            if key not in cache:
+                cache[key] = self._routes(adj, src, dst, budget)
+            return cache[key]
+
+        def search(index, remaining):
+            if index == len(ordered):
+                return {}
+            key, rate, src, dst = ordered[index]
+            for path in candidates(src, dst):
+                budget.tick()
+                if all(remaining.get(link, 0) >= rate for link in path):
+                    nxt = dict(remaining)
+                    for link in path:
+                        nxt[link] = nxt.get(link, 0) - rate
+                    rest = search(index + 1, nxt)
+                    if rest is not None:
+                        rest[key] = path
+                        return rest
+            return None
+
+        return search(0, dict(residual))
+
+    def _admit(self, db, workers, members, flows, spread, guard, budget):
+        catalog = {name: (rack, slots) for name, rack, slots in workers}
+        free = {name: slots for name, _, slots in workers}
+        options = {m.name: [(name, rack) for name, rack, slots in workers
+                            if slots >= m.slots and (not m.eligible or name in m.eligible)]
+                   for m in members}
+        ordered = sorted(members, key=lambda m: (len(options[m.name]), -m.slots, m.name))
+        adj, residual = self._graph(db)
+        assigned, racks = {}, set()
+        flow_specs = [(name, rate, src, dst) for name, src, dst, rate in flows]
+        physical, guard_break, guard_ok = [False], [False], [False]
+
+        def leaf():
+            physical[0] = True
+            if guard is not None and not _guard_fits(
+                    catalog, free, guard[1], guard[0], budget):
+                guard_break[0] = True
+                return None
+            guard_ok[0] = True
+            specs = [((name,), rate, catalog[assigned[src]][0], catalog[assigned[dst]][0])
+                     for name, rate, src, dst in flow_specs]
+            plan = self._assign_flows(specs, adj, residual, budget)
+            if plan is None:
+                return None
+            return dict(assigned), {name: plan[(name,)] for name, _, _, _ in flow_specs}
+
+        def search(index):
+            if index == len(ordered):
+                return leaf()
+            member = ordered[index]
+            for name, rack in options[member.name]:
+                budget.tick()
+                if free[name] < member.slots or (spread and rack in racks):
+                    continue
+                free[name] -= member.slots
+                assigned[member.name] = name
+                if spread:
+                    racks.add(rack)
+                found = search(index + 1)
+                if found is not None:
+                    return found
+                if spread:
+                    racks.remove(rack)
+                del assigned[member.name]
+                free[name] += member.slots
+            return None
+
+        result = search(0)
+        if result is not None:
+            return result
+        if not physical[0]:
+            raise NoPlacement('no complete layout fits')
+        if guard is not None and guard_break[0] and not guard_ok[0]:
+            raise GuardBlocked('guard blocked by network reservation')
+        raise FabricBlocked('no link paths can carry the flows')
+
+    def _teardown(self, job, installed):
+        for flow, path in installed:
+            try:
+                self.driver.select(job, flow, None)
+            except Exception:
+                pass
+            try:
+                self.driver.drain(job, flow, path)
+            except Exception:
+                pass
+            try:
+                self.driver.remove(job, flow, path)
+            except Exception:
+                pass
+
+    def reserve(self, job, members, flows, *, spread=False):
+        members, flows = self._validate_spec(job, members, flows, spread)
+        with self._locked() as locked:
+            if not locked:
+                raise FabricConflict('another fabric operation is in progress')
+            with self._db(write=True) as db:
+                if db.execute('SELECT 1 FROM fabric_pending WHERE id=1').fetchone():
+                    raise FabricConflict('an unfinished maintenance must be recovered first')
+                if db.execute("SELECT 1 FROM drains WHERE state='draining' LIMIT 1"
+                              ).fetchone():
+                    raise FabricConflict('an evacuating pool cannot admit network jobs')
+                if (db.execute('SELECT 1 FROM placements WHERE job=? LIMIT 1', (job,)).fetchone()
+                        or db.execute('SELECT 1 FROM fabric_jobs WHERE job=? LIMIT 1', (job,)).fetchone()):
+                    raise ValueError('job already reserved')
+                if db.execute('SELECT 1 FROM checkpoints WHERE job=? LIMIT 1', (job,)).fetchone():
+                    raise CheckpointConflict('job name is held by a checkpoint takeover')
+                if db.execute('SELECT COUNT(*) FROM fabric_jobs').fetchone()[0] >= self.MAX_JOBS:
+                    raise ValueError('network job limit reached')
+                workers = self.scheduler._free_workers(db)
+                guard = Scheduler._load_guard(db)
+                placement, paths = self._admit(
+                    db, workers, members, flows, spread, guard, _Budget())
+                installed = []
+                try:
+                    for name, src, dst, rate in flows:
+                        path = paths[name]
+                        self.driver.install(job, name, path, rate)
+                        installed.append((name, path))
+                    for name, src, dst, rate in flows:
+                        self.driver.select(job, name, paths[name])
+                    db.execute('INSERT INTO fabric_jobs VALUES (?,?,?,?,?)',
+                               (job,
+                                json.dumps([{'name': m.name, 'slots': m.slots,
+                                             'eligible': list(m.eligible)} for m in members]),
+                                int(spread),
+                                json.dumps(placement, sort_keys=True),
+                                json.dumps([{'name': name, 'src': src, 'dst': dst, 'rate': rate,
+                                             'path': list(paths[name])}
+                                            for name, src, dst, rate in flows], sort_keys=True)))
+                except BaseException:
+                    self._teardown(job, installed)
+                    raise
+        return {'placement': dict(placement), 'paths': {name: tuple(paths[name]) for name in paths}}
+
+    # ---------------------------------------------------------------- status
+    @staticmethod
+    def _public(row):
+        placement = json.loads(row[0])
+        flows = json.loads(row[1])
+        return {'placement': dict(placement),
+                'paths': {flow['name']: tuple(flow['path']) for flow in flows}}
+
+    def status(self, job):
+        if not isinstance(job, str) or not job:
+            raise ValueError('invalid job')
+        with self._db() as db:
+            row = db.execute('SELECT placement, flows FROM fabric_jobs WHERE job=?', (job,)).fetchone()
+        if row is None:
+            return None
+        return self._public(row)
+
+    # ------------------------------------------------------------- maintenance
+    def _known_flows(self, db):
+        """Every durable flow record as {job, name, src, dst, rate, path}."""
+        out = []
+        for job, placement, members_raw, flows_raw in db.execute(
+                'SELECT job, placement, members, flows FROM fabric_jobs ORDER BY job'):
+            placement = json.loads(placement)
+            member_worker = {item['name']: placement[item['name']]
+                             for item in json.loads(members_raw)}
+            for flow in json.loads(flows_raw):
+                out.append({'job': job, 'name': flow['name'], 'src': flow['src'],
+                            'dst': flow['dst'], 'rate': flow['rate'],
+                            'path': tuple(flow['path']),
+                            'src_worker': member_worker[flow['src']],
+                            'dst_worker': member_worker[flow['dst']]})
+        return out
+
+    def _affected_plans(self, db, disabled, flows, budget):
+        """Re-path every flow whose published path uses ``disabled``.
+
+        Returns ``[(job, flow, new_path)]`` for the affected flows, or ``None``
+        when no legal common replacement exists.  Unaffected flows keep their
+        published paths and their bandwidth is subtracted from the base capacity,
+        so the replacements cannot oversell any shared link.
+        """
+        catalog = {name: (rack, slots) for name, rack, slots in db.execute(
+            'SELECT name, rack, slots FROM workers')}
+        adj, residual = self._graph(db)
+        # The link is not disabled yet (a failed maintenance must leave it usable),
+        # so remove it from the routing graph for this planning pass only.
+        for src, links in adj.items():
+            adj[src] = [(link, target) for link, target in links if link != disabled]
+        base = dict(residual)
+        # Flows that are rerouted vacate their old reservations.  Only their
+        # non-disabled links return capacity; the disabled link is excluded
+        # from the graph below anyway.  Unaffected flows keep their reservations.
+        for flow in flows:
+            if disabled not in flow['path']:
+                continue
+            for link in flow['path']:
+                if link != disabled:
+                    base[link] = base.get(link, 0) + flow['rate']
+        affected = [flow for flow in flows if disabled in flow['path']]
+        specs = [((flow['job'], flow['name']), flow['rate'], catalog[flow['src_worker']][0],
+                  catalog[flow['dst_worker']][0]) for flow in affected]
+        plan = self._assign_flows(specs, adj, base, budget)
+        if plan is None:
+            return None
+        return [(flow['job'], flow, tuple(plan[(flow['job'], flow['name'])]))
+                for flow in affected]
+
+    def _deployed(self, job, flow_names=()):
+        # The switch adapter is the sole source of truth for installed rules.
+        deployed = {}
+        for flow in flow_names or self.scheduler_flows(job):
+            deployed[flow] = [tuple(path) for path in self.driver.inspect(job, flow)['paths']]
+        return deployed
+
+    def scheduler_flows(self, job):
+        with self._db() as db:
+            row = db.execute('SELECT flows FROM fabric_jobs WHERE job=?', (job,)).fetchone()
+        return [] if row is None else [flow['name'] for flow in json.loads(row[0])]
+
+    def maintain(self, link):
+        if not isinstance(link, str) or not link:
+            raise ValueError('invalid link')
+        with self._locked() as locked:
+            if not locked:
+                raise FabricConflict('another fabric operation is in progress')
+            with self._db() as db:
+                if db.execute('SELECT 1 FROM fabric_pending WHERE id=1').fetchone():
+                    raise FabricConflict('an unfinished maintenance must be recovered first')
+                row = db.execute('SELECT disabled FROM fabric_links WHERE name=?',
+                                 (link,)).fetchone()
+                if row is None:
+                    raise ValueError('unknown fabric link')
+                if row[0]:
+                    return None
+                flows = self._known_flows(db)
+                has_affected = any(link in flow['path'] for flow in flows)
+                plans = (self._affected_plans(db, link, flows, _Budget())
+                         if has_affected else [])
+            deployed = {}
+            for flow in flows:
+                shape = self.driver.inspect(flow['job'], flow['name'])
+                paths = [tuple(path) for path in shape['paths']]
+                active = shape['active']
+                deployed[(flow['job'], flow['name'])] = (
+                    paths, None if active is None else tuple(active))
+            if not has_affected:
+                with self._db(write=True) as write_db:
+                    write_db.execute('UPDATE fabric_links SET disabled=1 WHERE name=?',
+                                     (link,))
+                return None
+            if plans is None:
+                raise FabricBlocked('no replacement path for the affected flows')
+            # The pending record becomes durable before the device is touched, so
+            # a crash at any later point can always be rolled back by recover().
+            with self._db(write=True) as db:
+                if db.execute('SELECT 1 FROM fabric_pending WHERE id=1').fetchone():
+                    raise FabricConflict('an unfinished maintenance must be recovered first')
+                if db.execute('SELECT disabled FROM fabric_links WHERE name=?',
+                              (link,)).fetchone()[0]:
+                    return None
+                record = {'link': link, 'plans': []}
+                for job, flow, new_path in plans:
+                    paths, active = deployed.get((job, flow['name']), ([], None))
+                    rollback_entrance = flow['path'] if active is None else active
+                    # Only the published path is certain to be installed and safe
+                    # to depend on; other installed copies are the device's own
+                    # leftovers.  Publishing keeps the public path on the old route
+                    # until the new one is fully chosen, so recover() must return
+                    # the entrance there before it can remove the candidate.
+                    old_path = flow['path']
+                    record['plans'].append({
+                        'job': job, 'flow': flow['name'],
+                        'old': [list(old_path)],
+                        'new': list(new_path), 'rate': flow['rate'],
+                        'rollback_entrance': list(rollback_entrance)})
+                db.execute('INSERT OR REPLACE INTO fabric_pending VALUES (1,?)',
+                           (json.dumps(record, sort_keys=True),))
+            try:
+                for item in record['plans']:
+                    self.driver.install(item['job'], item['flow'], tuple(item['new']),
+                                        item['rate'])
+                for item in record['plans']:
+                    self.driver.select(item['job'], item['flow'], tuple(item['new']))
+                for item in record['plans']:
+                    for old_path in item['old']:
+                        self.driver.drain(item['job'], item['flow'], tuple(old_path))
+                        self.driver.remove(item['job'], item['flow'], tuple(old_path))
+                with self._db(write=True) as db:
+                    self._publish_maintenance(db, record)
+            except BaseException:
+                try:
+                    self._rollback_maintenance(record)
+                except Exception:
+                    # The device is still not usable: keep the pending record so a
+                    # later recover() can finish the rollback.
+                    pass
+                else:
+                    with self._db(write=True) as db:
+                        db.execute('DELETE FROM fabric_pending')
+                raise
+        return None
+
+    @staticmethod
+    def _publish_maintenance(db, record):
+        for item in record['plans']:
+            row = db.execute('SELECT flows FROM fabric_jobs WHERE job=?',
+                             (item['job'],)).fetchone()
+            if row is None:
+                continue
+            flows = json.loads(row[0])
+            for flow in flows:
+                if flow['name'] == item['flow']:
+                    flow['path'] = list(item['new'])
+            db.execute('UPDATE fabric_jobs SET flows=? WHERE job=?',
+                       (json.dumps(flows, sort_keys=True), item['job']))
+        db.execute('UPDATE fabric_links SET disabled=1 WHERE name=? AND disabled=0',
+                   (record['link'],))
+        db.execute('DELETE FROM fabric_pending')
+
+    def _rollback_maintenance(self, record):
+        # Undo in the reverse order of the forward steps: hand the entrance back
+        # to the old path, let its in-flight packets finish, then drop the
+        # candidate paths.  Every device call tolerates a redundant repeat, so a
+        # partially applied forward run is still a legal reverse run.
+        for item in record['plans']:
+            for old_path in item['old']:
+                self.driver.install(item['job'], item['flow'], tuple(old_path), item['rate'])
+            self.driver.select(item['job'], item['flow'],
+                               tuple(item.get('rollback_entrance', item['old'][0])))
+        for item in record['plans']:
+            for old_path in item['old']:
+                self.driver.drain(item['job'], item['flow'], tuple(old_path))
+        for item in record['plans']:
+            new = tuple(item['new'])
+            if any(tuple(old) == new for old in item['old']):
+                continue
+            self.driver.drain(item['job'], item['flow'], new)
+            self.driver.remove(item['job'], item['flow'], new)
+
+    def recover(self):
+        with self._locked() as locked:
+            if not locked:
+                raise FabricConflict('another fabric operation is in progress')
+            with self._db() as db:
+                row = db.execute('SELECT record FROM fabric_pending WHERE id=1').fetchone()
+            if row is None:
+                return None
+            record = json.loads(row[0])
+            # Restore the device to the pre-maintenance paths and entrance.  A
+            # failure here leaves the pending record in place for another try.
+            self._rollback_maintenance(record)
+            with self._db(write=True) as db:
+                db.execute('DELETE FROM fabric_pending')
+        return None
+
+    # ----------------------------------------------------------------- release
+    def release(self, job):
+        if not isinstance(job, str) or not job:
+            raise ValueError('invalid job')
+        with self._locked() as locked:
+            if not locked:
+                raise FabricConflict('another fabric operation is in progress')
+            with self._db() as db:
+                if db.execute('SELECT 1 FROM fabric_pending WHERE id=1').fetchone():
+                    raise FabricConflict('an unfinished maintenance must be recovered first')
+                row = db.execute('SELECT members, flows FROM fabric_jobs WHERE job=?',
+                                 (job,)).fetchone()
+            if row is None:
+                return 0
+            count = len(json.loads(row[0]))
+            flows = json.loads(row[1])
+            deployed = self._deployed(job, [flow['name'] for flow in flows])
+            # Drain and drop every installed copy before returning the bandwidth
+            # and slots.  The published path is the fallback for a device that
+            # reports no rule for some flow.
+            for flow in flows:
+                name = flow['name']
+                for path in deployed.get(name, [tuple(flow['path'])]):
+                    self.driver.select(job, name, None)
+                    self.driver.drain(job, name, path)
+                    self.driver.remove(job, name, path)
+            with self._db(write=True) as db:
+                db.execute('DELETE FROM fabric_jobs WHERE job=?', (job,))
+        return count
+
