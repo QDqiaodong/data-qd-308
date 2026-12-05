@@ -66,8 +66,14 @@ class TimelineConflict(Exception):
     """A fixed-window or backfill timeline rule rejects the operation."""
 
 
+class LaunchConflict(Exception):
+    """A launch handoff, worker generation or action acknowledgement conflicts."""
+
+
 MAX_TICK = 1_000_000_000
 TIMELINE_LIMIT = 16
+LAUNCH_LIMIT = 4
+MAX_GENERATION = 1_000_000_000
 
 
 class _Budget:
@@ -315,6 +321,11 @@ class Scheduler:
             db.execute('CREATE TABLE IF NOT EXISTS backfill_segments (job TEXT, attempt INTEGER, seq INTEGER, '
                        'start INTEGER, end INTEGER, work INTEGER, placement TEXT, state TEXT, '
                        'PRIMARY KEY(job,attempt,seq))')
+            # Launch handoff for an existing plain reservation: one record per job.
+            db.execute('CREATE TABLE IF NOT EXISTS launches (launch_id TEXT PRIMARY KEY, job TEXT UNIQUE, '
+                       'phase TEXT, opened TEXT, members TEXT, worker_state TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS launch_seq (id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'value INTEGER)')
             if not db.execute('SELECT 1 FROM clock LIMIT 1').fetchone():
                 db.execute('INSERT INTO clock VALUES (1,0)')
             current = db.execute('SELECT * FROM workers ORDER BY name').fetchall()
@@ -587,6 +598,369 @@ class Scheduler:
             db.execute('DELETE FROM guards')
         return placement
 
+    # ------------------------------------------------------------- launch groups
+    @staticmethod
+    def _load_launch_row(db, launch_id):
+        return db.execute('SELECT launch_id, job, phase, opened, members, worker_state '
+                          'FROM launches WHERE launch_id=?', (launch_id,)).fetchone()
+
+    @staticmethod
+    def _load_launch_job_row(db, job):
+        return db.execute('SELECT launch_id, job, phase, opened, members, worker_state '
+                          'FROM launches WHERE job=?', (job,)).fetchone()
+
+    @staticmethod
+    def _validate_launch_identity(launch_id, worker, generation):
+        if (not isinstance(launch_id, str) or not launch_id
+                or not isinstance(worker, str) or not worker
+                or type(generation) is not int or not 1 <= generation <= MAX_GENERATION):
+            raise ValueError('invalid launch identity')
+
+    @staticmethod
+    def _validate_held(held):
+        if not isinstance(held, dict):
+            raise ValueError('invalid held resource map')
+        for member, handle in held.items():
+            if (not isinstance(member, str) or not member
+                    or not isinstance(handle, str) or not handle):
+                raise ValueError('invalid held resource map')
+        if len(set(held.values())) != len(held):
+            raise ValueError('resource handles must be unique within a worker')
+        return dict(held)
+
+    def _launch_state(self, row):
+        members = json.loads(row[4])
+        blob = json.loads(row[5])
+        return {'launch_id': row[0], 'job': row[1], 'phase': row[2], 'opened': row[3],
+                'members': members, 'seq': blob['seq'], 'workers': blob['workers']}
+
+    def _save_workers(self, db, state):
+        db.execute('UPDATE launches SET worker_state=? WHERE launch_id=?',
+                   (json.dumps({'seq': state['seq'], 'workers': state['workers']}, sort_keys=True),
+                    state['launch_id']))
+
+    @staticmethod
+    def _launch_has_pending(state):
+        return any(slot['acked'] is None for holder in state['workers'].values()
+                   for slot in holder['actions'].values())
+
+    @staticmethod
+    def _launch_settled(state):
+        for holder in state['workers'].values():
+            if holder['held']:
+                return False
+            if any(slot['acked'] is None for slot in holder['actions'].values()):
+                return False
+        return True
+
+    @staticmethod
+    def _launch_ready_name(state, holder, name):
+        """Return the handle a member can start with in the holder's current generation."""
+        record = state['members'][name]
+        if record['worker'] != holder['worker'] or holder['current'] is None:
+            return None
+        handle = holder['confirmed'].get(name)
+        if handle is None or holder['held'].get(name) != handle:
+            return None
+        if any(slot['acked'] is None and slot['member'] == name
+               for slot in holder['actions'].values()):
+            return None
+        return handle
+
+    def _launch_plan(self, state):
+        members_out = {}
+        for name, record in state['members'].items():
+            holder = state['workers'].get(record['worker'])
+            if holder is None or holder['current'] is None:
+                return None
+            handle = self._launch_ready_name(state, holder, name)
+            if handle is None:
+                return None
+            members_out[name] = {'worker': record['worker'],
+                                 'generation': holder['current'], 'handle': handle}
+        return {'job': state['job'], 'launch_id': state['launch_id'], 'members': members_out}
+
+    def _new_action(self, state, holder, kind, member, *, handle=None, acked=None,
+                    result_handle=None, slotstate='pending'):
+        state['seq'] += 1
+        action_id = f'{state["launch_id"]}-{state["seq"]}'
+        slot = {'id': action_id, 'kind': kind, 'member': member, 'handle': handle,
+                'acked': acked, 'result_handle': result_handle, 'state': slotstate}
+        holder['actions'][action_id] = slot
+        return slot
+
+    def begin_launch(self, job):
+        if not isinstance(job, str) or not job:
+            raise ValueError('invalid job')
+        with self._db(write=True) as db:
+            rows = db.execute('SELECT member, worker, slots FROM placements WHERE job=? '
+                              'ORDER BY member', (job,)).fetchall()
+            if not rows:
+                raise ValueError('no plain reservation for job')
+            if db.execute("SELECT 1 FROM drains WHERE state='draining' LIMIT 1").fetchone():
+                raise LaunchConflict('a drain is in progress')
+            if db.execute('SELECT 1 FROM launches WHERE job=?', (job,)).fetchone():
+                raise ValueError('job already has a launch record')
+            if db.execute('SELECT COUNT(*) FROM launches').fetchone()[0] >= LAUNCH_LIMIT:
+                raise ValueError('launch record limit reached')
+            counter = db.execute('SELECT value FROM launch_seq WHERE id=1').fetchone()
+            value = counter[0] + 1 if counter else 1
+            db.execute('INSERT OR REPLACE INTO launch_seq VALUES (1,?)', (value,))
+            launch_id = f'L{value}'
+            members = {member: {'worker': worker} for member, worker, _ in rows}
+            workers = {}
+            for worker in sorted({worker for _, worker, _ in rows}):
+                workers[worker] = {'worker': worker, 'current': None, 'confirmed': {},
+                                   'held': {}, 'actions': {}, 'last': None}
+            state = {'launch_id': launch_id, 'job': job, 'phase': 'preparing', 'opened': None,
+                     'members': members, 'seq': 0, 'workers': workers}
+            db.execute('INSERT INTO launches VALUES (?,?,?,?,?,?)',
+                       (launch_id, job, 'preparing', None, json.dumps(members, sort_keys=True),
+                        json.dumps({'seq': 0, 'workers': workers}, sort_keys=True)))
+        return launch_id
+
+    def _rewrite_worker_generation(self, state, holder, generation, held, carrier):
+        """Install a worker generation and derive its fresh action set.
+
+        ``held`` is the complete set of physical resources the worker says still
+        exists.  Anything not reported is treated as gone.  A confirmed handle
+        reported unchanged may be adopted; any other reported resource must be
+        physically removed before that member can be prepared again.
+        """
+        previous = dict(holder['confirmed'])
+        local = [name for name, record in state['members'].items()
+                 if record['worker'] == holder['worker']]
+        holder['current'] = generation
+        holder['confirmed'] = {}
+        holder['held'] = {}
+        holder['actions'] = {}
+        holder['last'] = None
+        for name in local:
+            if name in held:
+                handle = held[name]
+                if carrier and previous.get(name) == handle:
+                    # The old generation already confirmed this exact resource: adopt it.
+                    self._new_action(state, holder, 'PREPARE', name, handle=handle,
+                                     acked='ok', result_handle=handle, slotstate='done')
+                    holder['confirmed'][name] = handle
+                else:
+                    # An unconfirmed or different physical resource must be removed first.
+                    self._new_action(state, holder, 'DISCARD', name, handle=handle)
+                holder['held'][name] = handle
+            elif carrier:
+                self._new_action(state, holder, 'PREPARE', name)
+
+    def connect_launch_worker(self, launch_id, worker, generation, held):
+        self._validate_launch_identity(launch_id, worker, generation)
+        held = self._validate_held(held)
+        with self._db(write=True) as db:
+            row = self._load_launch_row(db, launch_id)
+            if row is None:
+                raise LaunchConflict('unknown launch')
+            state = self._launch_state(row)
+            if state['phase'] in ('opened', 'cancelled'):
+                raise LaunchConflict('the launch no longer accepts a worker')
+            holder = state['workers'].get(worker)
+            if holder is None:
+                raise LaunchConflict('unknown worker for this launch')
+            owning = {name for name, record in state['members'].items()
+                      if record['worker'] == worker}
+            if any(member not in owning for member in held):
+                raise ValueError('held member is not placed on this worker')
+            if holder['current'] is not None and generation < holder['current']:
+                raise LaunchConflict('stale worker generation')
+            if holder['current'] == generation:
+                if held != holder['held']:
+                    raise LaunchConflict('held resources changed for the current generation')
+                return False
+            self._rewrite_worker_generation(state, holder, generation, held,
+                                            carrier=state['phase'] == 'preparing')
+            self._save_workers(db, state)
+        return True
+
+    def next_launch_action(self, launch_id, worker, generation):
+        self._validate_launch_identity(launch_id, worker, generation)
+        with self._db(write=True) as db:
+            row = self._load_launch_row(db, launch_id)
+            if row is None:
+                raise LaunchConflict('unknown launch')
+            state = self._launch_state(row)
+            holder = state['workers'].get(worker)
+            if holder is None:
+                raise LaunchConflict('unknown worker for this launch')
+            if holder['current'] != generation:
+                raise LaunchConflict('generation is not current')
+            if state['phase'] in ('opened', 'cancelled'):
+                return None
+            issued = [slot for slot in holder['actions'].values()
+                      if slot['acked'] is None and slot['state'] == 'issued']
+            if issued:
+                slot = min(issued, key=lambda s: s['id'])
+            else:
+                pending = [slot for slot in holder['actions'].values()
+                           if slot['acked'] is None and slot['state'] == 'pending']
+                if not pending:
+                    return None
+                slot = min(pending, key=lambda s: s['id'])
+                slot['state'] = 'issued'
+                self._save_workers(db, state)
+            handle = slot['handle'] if slot['kind'] == 'DISCARD' else None
+            return {'id': slot['id'], 'kind': slot['kind'], 'member': slot['member'],
+                    'handle': handle}
+
+    def _resolve_discard(self, state, holder, slot, ok):
+        member = slot['member']
+        if ok:
+            slot.update(acked='ok', result_handle=None, handle=None, state='done')
+            holder['held'].pop(member, None)
+            if state['phase'] == 'preparing':
+                self._new_action(state, holder, 'PREPARE', member)
+        else:
+            # The physical resource is still present; keep driving its cleanup.
+            slot.update(acked='failed', result_handle=None, state='failed')
+            self._new_action(state, holder, 'DISCARD', member, handle=slot['handle'])
+
+    def _resolve_prepare(self, state, holder, slot, ok, handle):
+        member = slot['member']
+        if ok:
+            slot.update(acked='ok', handle=handle, result_handle=handle, state='done')
+            holder['held'][member] = handle
+            holder['confirmed'][member] = handle
+            if state['phase'] == 'cancelling':
+                # The resource now exists and must be removed before cancellation ends.
+                self._new_action(state, holder, 'DISCARD', member, handle=handle)
+        else:
+            slot.update(acked='failed', result_handle=None, handle=None, state='failed')
+            holder['held'].pop(member, None)
+            holder['confirmed'].pop(member, None)
+            if state['phase'] == 'preparing':
+                self._new_action(state, holder, 'PREPARE', member)
+
+    def ack_launch_action(self, launch_id, worker, generation, action_id, *, ok, handle=None):
+        if (not isinstance(launch_id, str) or not launch_id
+                or not isinstance(worker, str) or not worker
+                or type(generation) is not int or not 1 <= generation <= MAX_GENERATION
+                or not isinstance(action_id, str) or not action_id
+                or not isinstance(ok, bool)
+                or (handle is not None and (not isinstance(handle, str) or not handle))):
+            raise ValueError('invalid launch acknowledgement')
+        with self._db(write=True) as db:
+            row = self._load_launch_row(db, launch_id)
+            if row is None:
+                raise LaunchConflict('unknown launch')
+            state = self._launch_state(row)
+            holder = state['workers'].get(worker)
+            if holder is None:
+                raise LaunchConflict('unknown worker for this launch')
+            if holder['current'] != generation:
+                raise LaunchConflict('generation is not current')
+            slot = holder['actions'].get(action_id)
+            if slot is None:
+                raise LaunchConflict('unknown action')
+            if state['phase'] in ('opened', 'cancelled'):
+                raise LaunchConflict('the launch no longer accepts acknowledgements')
+            result = [action_id, ok, handle]
+            if slot['acked'] is not None:
+                if holder['last'] == result:
+                    return False
+                raise LaunchConflict('acknowledgement does not match the latest confirmed action')
+            if slot['state'] != 'issued':
+                raise LaunchConflict('action was not issued')
+            if slot['kind'] == 'PREPARE':
+                if ok:
+                    if not handle:
+                        raise ValueError('successful preparation needs a new resource handle')
+                    if handle in {h for h in holder['held'].values() if h is not None}:
+                        raise LaunchConflict('resource handle is already in use on this worker')
+                elif handle is not None:
+                    raise ValueError('a failed preparation takes no handle')
+                self._resolve_prepare(state, holder, slot, ok, handle if ok else None)
+            else:
+                if not ok and handle is not None:
+                    raise ValueError('a failed cleanup takes no handle')
+                if ok and slot['handle'] is not None and handle not in (None, slot['handle']):
+                    raise ValueError('cleanup confirmation does not match the discarded resource')
+                self._resolve_discard(state, holder, slot, ok)
+            holder['last'] = result
+            self._save_workers(db, state)
+            if state['phase'] == 'cancelling' and self._launch_settled(state):
+                state['phase'] = 'cancelled'
+                db.execute('UPDATE launches SET phase=? WHERE launch_id=?',
+                           ('cancelled', launch_id))
+        return True
+
+    def open_launch(self, launch_id):
+        if not isinstance(launch_id, str) or not launch_id:
+            raise ValueError('invalid launch')
+        with self._db(write=True) as db:
+            row = self._load_launch_row(db, launch_id)
+            if row is None:
+                raise LaunchConflict('unknown launch')
+            state = self._launch_state(row)
+            if state['phase'] == 'cancelling':
+                raise LaunchConflict('the launch is being cancelled')
+            if state['phase'] == 'cancelled':
+                raise LaunchConflict('the launch was cancelled')
+            if state['phase'] == 'opened':
+                return json.loads(state['opened'])
+            if self._launch_has_pending(state):
+                return None
+            plan = self._launch_plan(state)
+            if plan is None:
+                return None
+            state['phase'] = 'opened'
+            state['opened'] = json.dumps(plan, sort_keys=True)
+            db.execute('UPDATE launches SET phase=?, opened=? WHERE launch_id=?',
+                       ('opened', state['opened'], launch_id))
+        return plan
+
+    def cancel_launch(self, launch_id):
+        if not isinstance(launch_id, str) or not launch_id:
+            raise ValueError('invalid launch')
+        with self._db(write=True) as db:
+            row = self._load_launch_row(db, launch_id)
+            if row is None:
+                raise LaunchConflict('unknown launch')
+            state = self._launch_state(row)
+            if state['phase'] == 'opened':
+                raise LaunchConflict('a started launch cannot be cancelled')
+            if state['phase'] == 'cancelled':
+                return None
+            if state['phase'] == 'preparing':
+                state['phase'] = 'cancelling'
+                for holder in state['workers'].values():
+                    # Never hand out fresh preparations during cancellation.
+                    for slot in holder['actions'].values():
+                        if slot['acked'] is None and slot['kind'] == 'PREPARE' \
+                                and slot['state'] == 'pending':
+                            slot.update(acked='failed', state='failed', handle=None)
+                    # Any physical resource still present must be cleaned up.
+                    for member, resource in list(holder['held'].items()):
+                        if not any(slot['kind'] == 'DISCARD' and slot['handle'] == resource
+                                   and slot['acked'] is None
+                                   for slot in holder['actions'].values()):
+                            self._new_action(state, holder, 'DISCARD', member, handle=resource)
+                self._save_workers(db, state)
+                db.execute('UPDATE launches SET phase=? WHERE launch_id=?',
+                           ('cancelling', launch_id))
+            if self._launch_settled(state):
+                state['phase'] = 'cancelled'
+                db.execute('UPDATE launches SET phase=? WHERE launch_id=?',
+                           ('cancelled', launch_id))
+        return None
+
+    def _launch_blocks_release(self, db, job):
+        row = self._load_launch_job_row(db, job)
+        if row is None:
+            return False
+        phase = row[2]
+        if phase in ('preparing', 'cancelling'):
+            return True
+        if phase == 'cancelled':
+            return not self._launch_settled(self._launch_state(row))
+        return False
+
+
     # ------------------------------------------------------------------- drains
     def begin_drain(self, worker, profiles):
         if not isinstance(worker, str) or not worker:
@@ -600,6 +974,9 @@ class Scheduler:
                 raise ValueError('unknown worker')
             if db.execute('SELECT 1 FROM drains WHERE worker=?', (worker,)).fetchone():
                 raise DrainConflict('worker already draining or drained')
+            if db.execute("SELECT 1 FROM launches WHERE phase IN ('preparing','cancelling') LIMIT 1",
+                          ).fetchone():
+                raise LaunchConflict('an unfinished launch group blocks a new drain')
             if db.execute("SELECT 1 FROM drains WHERE state='draining' LIMIT 1").fetchone():
                 raise DrainConflict('another drain is in progress')
             if db.execute('SELECT 1 FROM guards WHERE id=1').fetchone():
@@ -778,10 +1155,13 @@ class Scheduler:
 
     def release(self, job):
         with self._db(write=True) as db:
+            if self._launch_blocks_release(db, job):
+                raise LaunchConflict('the launch group has not finished cleanup')
             if db.execute("SELECT 1 FROM drain_jobs WHERE job=? "
                           "AND EXISTS (SELECT 1 FROM drains WHERE state='draining')", (job,)).fetchone():
                 raise DrainConflict('registered job cannot be released while draining')
             db.execute('DELETE FROM copies WHERE job=?', (job,))
+            db.execute('DELETE FROM launches WHERE job=?', (job,))
             return db.execute('DELETE FROM placements WHERE job=?', (job,)).rowcount
 
     # =========================================================== timed windows

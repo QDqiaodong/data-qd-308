@@ -135,6 +135,79 @@ with TemporaryDirectory() as temp:
 
 Run it with `python3 -B drain_demo.py`.
 
+## Launching a reserved group
+
+An ordinary `reserve` only allocates slots; it does not prepare physical resources. A
+*launch* is the whole-group handoff from a plain reservation to the process, endpoints and
+other start resources on each worker. It binds the reservation's current members and workers
+and never changes the layout or slot count. Each worker agent prepares/discards resources
+through pull actions and idempotent acknowledgements, and the coordinator starts the job only
+from one complete start list.
+
+- `Scheduler.begin_launch(job)` returns a non-empty, never-reused `launch_id` for an existing
+  plain reservation. Input errors, a missing plain reservation, a second record for the same
+  reservation, or a fifth live record in one library raise `ValueError`. A library keeps at
+  most four launch records; each reservation has at most one. Releasing the original
+  reservation deletes its record once its cleanup has finished, and reserving the same name
+  again yields a fresh `launch_id`.
+- `Scheduler.connect_launch_worker(launch_id, worker, generation, held)` registers the worker
+  agent. `generation` is an integer in `[1, 1_000_000_000]` and strictly increases per launch
+  and worker; before reporting a new generation the worker stops the old agent from making
+  new physical changes. `held` is `{member: handle}` listing every preparation resource that
+  actually still exists on that worker for members placed there (at most one non-empty string
+  per member, unique per worker). The first report or a higher generation returns `True`;
+  re-reporting the current generation with the same `held` returns `False` and does not roll
+  back later operations. A different `held` for the current generation, or an older
+  generation, raises `LaunchConflict`. After a new generation the old generation's pending
+  operations and confirmations can no longer change state: an unchanged confirmed handle may
+  be inherited, any other reported resource must be discarded before the member is prepared
+  again, and unreported resources are treated as gone.
+- `Scheduler.next_launch_action(launch_id, worker, generation)` returns the next
+  `{"id", "kind", "member", "handle"}` (`kind` is `PREPARE` or `DISCARD`; `handle` is `None`
+  for `PREPARE` and the real handle for `DISCARD`), or `None` when nothing can be issued.
+  Each worker has at most one outstanding action at a time; an unacknowledged action is
+  returned unchanged on repeat calls, including from a reopened SQLite connection.
+- `Scheduler.ack_launch_action(launch_id, worker, generation, action_id, *, ok, handle=None)`
+  records the result. The first confirmation returns `True`. A successful `PREPARE` must carry
+  a new resource handle; anything else leaves `handle` empty. A failed preparation means no
+  resource remains and may be retried; a failed cleanup means the resource is still there and
+  its `DISCARD` is driven again. Re-sending the current generation's latest confirmed action
+  with the identical result returns `False`; other older actions, older generations, the wrong
+  worker, unknown identities, or an opposite result raise `LaunchConflict`. Malformed input
+  raises `ValueError`. Agents deduplicate by action id; a process that is not yet ready does
+  not run the job itself.
+
+### Claiming the start list
+
+`Scheduler.open_launch(launch_id)` is the coordinator's single entry point. While any member
+is not ready or any action is still awaiting acknowledgement it returns `None`. Once every
+member of the group is ready at each worker's current generation it atomically returns the
+complete `{"job", "launch_id", "members": {member: {"worker", "generation", "handle"}}}`. All
+handles in that list are usable current-generation resources. Later `open_launch` calls return
+the same frozen list; agents that try to re-register or re-acknowledge that record afterwards
+raise `LaunchConflict`. This is the handoff point: the caller that received the list now owns
+running, exiting and eventually releasing the job. The scheduler does not take over the
+process.
+
+### Abandoning a launch
+
+`Scheduler.cancel_launch(launch_id)` returns `None`. It never issues a start list and issues
+no new `PREPARE` actions. A preparation already issued may still succeed later; whichever
+resource it leaves behind must then be discarded. The cancellation finishes only after every
+known resource has been cleaned up and no unresolved preparation remains. Repeat cancels
+return `None`; a launch that already produced a start list cannot be cancelled, and
+`open_launch` during/after cancellation raises `LaunchConflict`.
+
+`release(job)` on a reservation whose launch is preparing or whose cleanup is unfinished
+raises `LaunchConflict`; after the cancellation completes the original `release` returns the
+whole group's slots as usual. `open_launch` after a start list is authoritative, so an opened
+record no longer blocks the original `release`/drain capability. Preparing/cancelling records
+and live workers are mutually exclusive: `begin_launch` while a drain is in progress raises
+`LaunchConflict`, and `begin_drain` while a launch is preparing or cancelling raises the same
+error. Launch state lives in the same SQLite library and survives process restarts. Local,
+guard, timed-window and cross-pool reservations keep their existing behaviour; only ordinary
+local reservations gain a launch entry point.
+
 ## Timed windows and backfill
 
 A pool keeps its own integer-tick clock, starting at 0 and ranging through
@@ -259,6 +332,7 @@ Python 3.9+ and its standard-library SQLite module. The demo uses synthetic work
 python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
+.venv/bin/python -B test_launch.py
 .venv/bin/python -B demo.py
 .venv/bin/python -B drain_demo.py
 .venv/bin/python -B federation_demo.py
