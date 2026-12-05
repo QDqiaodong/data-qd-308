@@ -8,6 +8,7 @@ each logical member.
 """
 import copy
 import fcntl
+import hashlib
 import json
 import os
 import sqlite3
@@ -70,10 +71,18 @@ class LaunchConflict(Exception):
     """A launch handoff, worker generation or action acknowledgement conflicts."""
 
 
+class CheckpointConflict(Exception):
+    """A checkpoint takeover, save, pause, resume or read conflicts with state."""
+
+
 MAX_TICK = 1_000_000_000
 TIMELINE_LIMIT = 16
 LAUNCH_LIMIT = 4
 MAX_GENERATION = 1_000_000_000
+CHECKPOINT_BLOCK_SIZE = 4096
+CHECKPOINT_MAX_BLOCKS = 16
+CHECKPOINT_MAX_STEP = 1_000_000_000
+CHECKPOINT_SPACE_HEADROOM = 8192
 
 
 class _Budget:
@@ -326,6 +335,14 @@ class Scheduler:
                        'phase TEXT, opened TEXT, members TEXT, worker_state TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS launch_seq (id INTEGER PRIMARY KEY CHECK(id=1), '
                        'value INTEGER)')
+            # Whole-group checkpoint takeover: one record per library while active.
+            db.execute('CREATE TABLE IF NOT EXISTS checkpoints (job TEXT PRIMARY KEY, run TEXT UNIQUE, '
+                       'state TEXT, step INTEGER, spread INTEGER, blocks_per_member INTEGER, '
+                       'data_dir TEXT, members TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS checkpoint_blocks (job TEXT, member TEXT, '
+                       'block_index INTEGER, digest TEXT, PRIMARY KEY(job, member, block_index))')
+            db.execute('CREATE TABLE IF NOT EXISTS checkpoint_run_seq (id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'value INTEGER)')
             if not db.execute('SELECT 1 FROM clock LIMIT 1').fetchone():
                 db.execute('INSERT INTO clock VALUES (1,0)')
             current = db.execute('SELECT * FROM workers ORDER BY name').fetchall()
@@ -357,6 +374,8 @@ class Scheduler:
         with self._db(write=True) as db:
             if db.execute('SELECT 1 FROM placements WHERE job=? LIMIT 1', (job,)).fetchone():
                 raise ValueError('job already reserved')
+            if db.execute('SELECT 1 FROM checkpoints WHERE job=? LIMIT 1', (job,)).fetchone():
+                raise CheckpointConflict('job name is held by a checkpoint takeover')
             active = db.execute("SELECT worker FROM drains WHERE state='draining'").fetchone()
             if not active:
                 return self._reserve_plain(db, job, members, spread)
@@ -697,6 +716,8 @@ class Scheduler:
                               'ORDER BY member', (job,)).fetchall()
             if not rows:
                 raise ValueError('no plain reservation for job')
+            if db.execute('SELECT 1 FROM checkpoints WHERE job=? LIMIT 1', (job,)).fetchone():
+                raise CheckpointConflict('a checkpoint takeover cannot use the launch path')
             if db.execute("SELECT 1 FROM drains WHERE state='draining' LIMIT 1").fetchone():
                 raise LaunchConflict('a drain is in progress')
             if db.execute('SELECT 1 FROM launches WHERE job=?', (job,)).fetchone():
@@ -972,6 +993,8 @@ class Scheduler:
                        for name, rack, slots in db.execute('SELECT name, rack, slots FROM workers')}
             if worker not in catalog:
                 raise ValueError('unknown worker')
+            if db.execute("SELECT 1 FROM checkpoints WHERE state='running' LIMIT 1").fetchone():
+                raise CheckpointConflict('a running checkpoint takeover must pause before draining')
             if db.execute('SELECT 1 FROM drains WHERE worker=?', (worker,)).fetchone():
                 raise DrainConflict('worker already draining or drained')
             if db.execute("SELECT 1 FROM launches WHERE phase IN ('preparing','cancelling') LIMIT 1",
@@ -1155,6 +1178,8 @@ class Scheduler:
 
     def release(self, job):
         with self._db(write=True) as db:
+            if db.execute('SELECT 1 FROM checkpoints WHERE job=? LIMIT 1', (job,)).fetchone():
+                raise CheckpointConflict('the checkpoint takeover must forget the job before release')
             if self._launch_blocks_release(db, job):
                 raise LaunchConflict('the launch group has not finished cleanup')
             if db.execute("SELECT 1 FROM drain_jobs WHERE job=? "
@@ -1163,6 +1188,359 @@ class Scheduler:
             db.execute('DELETE FROM copies WHERE job=?', (job,))
             db.execute('DELETE FROM launches WHERE job=?', (job,))
             return db.execute('DELETE FROM placements WHERE job=?', (job,)).rowcount
+
+    # ======================================================= gang checkpoints
+    @staticmethod
+    def _fsync_dir(path):
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _cp_members_json(self, members):
+        return json.dumps([{'name': m.name, 'slots': m.slots, 'eligible': list(m.eligible)}
+                           for m in members], sort_keys=True)
+
+    @staticmethod
+    def _cp_members_from_json(raw):
+        return tuple(Member(m['name'], m['slots'], tuple(m['eligible'])) for m in json.loads(raw))
+
+    def _cp_load(self, db, job):
+        row = db.execute(
+            'SELECT run, state, step, spread, blocks_per_member, data_dir, members '
+            'FROM checkpoints WHERE job=?', (job,)).fetchone()
+        if row is None:
+            return None
+        return {'run': row[0], 'state': row[1], 'step': row[2], 'spread': bool(row[3]),
+                'blocks_per_member': row[4], 'data_dir': row[5],
+                'members': self._cp_members_from_json(row[6])}
+
+    def _cp_new_run(self, db):
+        row = db.execute('SELECT value FROM checkpoint_run_seq WHERE id=1').fetchone()
+        value = row[0] + 1 if row else 1
+        db.execute('INSERT OR REPLACE INTO checkpoint_run_seq VALUES (1,?)', (value,))
+        return f'R{value}'
+
+    def _cp_gc_objects(self, data_dir, referenced):
+        obj_dir = os.path.join(data_dir, 'obj')
+        if not os.path.isdir(obj_dir):
+            return
+        for name in os.listdir(obj_dir):
+            if name not in referenced:
+                try:
+                    os.unlink(os.path.join(obj_dir, name))
+                except FileNotFoundError:
+                    pass
+
+    def enable_checkpoint(self, job, members, *, spread=False, blocks_per_member, data_dir):
+        members = tuple(members)
+        if (not isinstance(job, str) or not job or not 1 <= len(members) <= 12
+                or len({m.name for m in members}) != len(members)
+                or any(not isinstance(m.name, str) or not m.name or type(m.slots) is not int
+                       or not 1 <= m.slots <= 1024 or not isinstance(m.eligible, tuple)
+                       for m in members)
+                or not isinstance(spread, bool)
+                or type(blocks_per_member) is not int
+                or not 1 <= blocks_per_member <= CHECKPOINT_MAX_BLOCKS):
+            raise ValueError('invalid checkpoint takeover spec')
+        if not isinstance(data_dir, (str, os.PathLike)):
+            raise ValueError('invalid checkpoint data directory')
+        data_dir = os.path.abspath(os.fspath(data_dir))
+        with self._db(write=True) as db:
+            if db.execute('SELECT 1 FROM checkpoints LIMIT 1').fetchone():
+                raise CheckpointConflict('the pool already owns a checkpoint takeover')
+            if db.execute('SELECT 1 FROM drains LIMIT 1').fetchone():
+                raise CheckpointConflict('an evacuating pool cannot take over checkpoints')
+            if db.execute('SELECT 1 FROM launches WHERE job=?', (job,)).fetchone():
+                raise CheckpointConflict('a job with a launch record cannot be taken over')
+            rows = db.execute('SELECT member, worker, slots FROM placements WHERE job=? '
+                              'ORDER BY member', (job,)).fetchall()
+            if not rows:
+                raise ValueError('no plain reservation for job')
+            reserved = {member: (worker, slots) for member, worker, slots in rows}
+            if set(reserved) != {m.name for m in members}:
+                raise ValueError('checkpoint members must match the reserved layout')
+            catalog = {name: (rack, slots)
+                       for name, rack, slots in db.execute(
+                           'SELECT name, rack, slots FROM workers')}
+            racks_in_use = set()
+            for member in members:
+                host, slots = reserved[member.name]
+                if slots != member.slots:
+                    raise ValueError('checkpoint members must match the reserved layout')
+                eligible = member.eligible or tuple(catalog)
+                if any(name not in catalog for name in eligible):
+                    raise ValueError('unknown eligible worker')
+                if host not in eligible:
+                    raise ValueError('reserved layout violates the member eligibility')
+                rack = catalog[host][0]
+                if spread and rack in racks_in_use:
+                    raise ValueError('reserved layout violates spread')
+                racks_in_use.add(rack)
+            if not os.path.isdir(data_dir):
+                raise ValueError('checkpoint data directory does not exist')
+            if os.listdir(data_dir):
+                raise ValueError('checkpoint data directory must be empty')
+            run = self._cp_new_run(db)
+            db.execute('INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?,?)',
+                       (job, run, 'running', None, int(spread), blocks_per_member,
+                        data_dir, self._cp_members_json(members)))
+        os.makedirs(os.path.join(data_dir, 'obj'), exist_ok=True)
+        self._fsync_dir(data_dir)
+        return run
+
+    @staticmethod
+    def _cp_validate_patches(patches, members):
+        if not isinstance(patches, dict):
+            raise ValueError('invalid checkpoint patches')
+        member_names = {m.name for m in members}
+        for member, block_map in patches.items():
+            if not isinstance(member, str) or not member:
+                raise ValueError('invalid checkpoint patches')
+            if member not in member_names:
+                raise CheckpointConflict('patch names an unknown member')
+            if not isinstance(block_map, dict) or not block_map:
+                raise ValueError('invalid checkpoint patches')
+            for index, blob in block_map.items():
+                if type(index) is not int or index < 0:
+                    raise ValueError('invalid block index')
+                if not isinstance(blob, (bytes, bytearray)) \
+                        or len(blob) != CHECKPOINT_BLOCK_SIZE:
+                    raise ValueError('each checkpoint block must be exactly 4096 bytes')
+
+    def save_checkpoint(self, job, run, step, patches, *, fault=None):
+        if fault is not None and not callable(fault):
+            raise ValueError('fault hook must be callable')
+        if type(step) is not int or not 0 <= step <= CHECKPOINT_MAX_STEP:
+            raise ValueError('invalid checkpoint step')
+        with self._db(write=True) as db:
+            meta = self._cp_load(db, job)
+            if meta is None:
+                raise CheckpointConflict('unknown checkpoint')
+            if run != meta['run']:
+                raise CheckpointConflict('stale run identity')
+            if meta['state'] != 'running':
+                raise CheckpointConflict('checkpoint is not running')
+            members = meta['members']
+            blocks_per_member = meta['blocks_per_member']
+            self._cp_validate_patches(patches, members)
+            for block_map in patches.values():
+                if any(index >= blocks_per_member for index in block_map):
+                    raise ValueError('block index is outside the member block range')
+            if step == 0:
+                if meta['step'] is not None:
+                    raise CheckpointConflict('step 0 may only be published once')
+                if set(patches) != {m.name for m in members}:
+                    raise CheckpointConflict('the first step must cover every member')
+                for member in members:
+                    block_map = patches[member.name]
+                    if set(block_map) != set(range(blocks_per_member)):
+                        raise CheckpointConflict('the first step must publish every block')
+            else:
+                if meta['step'] != step - 1:
+                    raise CheckpointConflict('checkpoint steps must be published in order')
+                total_blocks = sum(len(block_map) for block_map in patches.values())
+                if not 1 <= total_blocks <= 2:
+                    raise CheckpointConflict('a later step changes one or two blocks')
+            ordered = sorted(
+                ((member, index, bytes(blob))
+                 for member, block_map in patches.items()
+                 for index, blob in block_map.items()),
+                key=lambda item: (item[0], item[1]))
+            current = {
+                (member, index): digest
+                for member, index, digest in db.execute(
+                    'SELECT member, block_index, digest FROM checkpoint_blocks WHERE job=?', (job,))}
+            data_dir = meta['data_dir']
+            obj_dir = os.path.join(data_dir, 'obj')
+            os.makedirs(obj_dir, exist_ok=True)
+            tmp_path = os.path.join(data_dir, 'tmp')
+            # Deterministic cleanup of payloads from an abandoned update.  A tmp
+            # file only exists when a previous update was interrupted, so the very
+            # first publish never triggers this sweep.
+            if os.path.exists(tmp_path):
+                self._cp_gc_objects(data_dir, set(current.values()))
+            try:
+                durable = []
+                first_hook = step != 0 and fault is not None
+                for member, index, blob in ordered:
+                    digest = hashlib.sha256(blob).hexdigest()
+                    obj_path = os.path.join(obj_dir, digest)
+                    if not os.path.exists(obj_path):
+                        with open(tmp_path, 'wb') as handle:
+                            handle.write(blob)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        os.replace(tmp_path, obj_path)
+                        self._fsync_dir(obj_dir)
+                    durable.append((member, index, digest))
+                    if first_hook:
+                        first_hook = False
+                        fault('block_durable')
+                # Re-check the takeover inside the same write transaction before the
+                # atomic metadata switch that publishes the new complete image.
+                state_row = db.execute('SELECT run, state, step FROM checkpoints WHERE job=?',
+                                       (job,)).fetchone()
+                if state_row is None or state_row[0] != run or state_row[1] != 'running' \
+                        or state_row[2] != meta['step']:
+                    raise CheckpointConflict('checkpoint state changed during the save')
+                db.executemany(
+                    'INSERT INTO checkpoint_blocks VALUES (?,?,?,?) '
+                    'ON CONFLICT(job, member, block_index) DO UPDATE SET digest=excluded.digest',
+                    [(job, member, index, digest) for member, index, digest in durable])
+                db.execute('UPDATE checkpoints SET step=? WHERE job=? AND run=?',
+                           (step, job, run))
+                referenced = {digest for (digest,) in db.execute(
+                    'SELECT DISTINCT digest FROM checkpoint_blocks WHERE job=?', (job,))}
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except FileNotFoundError:
+                        pass
+            # Steady-state rule: after a stable publish only one complete image
+            # worth of payloads remains, leaving the full headroom for the next step.
+            self._cp_gc_objects(data_dir, referenced)
+        if step != 0 and fault is not None:
+            fault('published')
+        return step
+
+    def read_checkpoint(self, job):
+        if not isinstance(job, str) or not job:
+            raise ValueError('invalid job')
+        with self._db() as db:
+            meta = self._cp_load(db, job)
+            if meta is None:
+                raise CheckpointConflict('unknown checkpoint')
+            blocks = {member.name: [] for member in meta['members']}
+            digests = {}
+            for member, index, digest in db.execute(
+                    'SELECT member, block_index, digest FROM checkpoint_blocks WHERE job=? '
+                    'ORDER BY member, block_index', (job,)):
+                digests[(member, index)] = digest
+            data_dir = meta['data_dir']
+            for (member, index), digest in sorted(digests.items()):
+                obj_path = os.path.join(data_dir, 'obj', digest)
+                with open(obj_path, 'rb') as handle:
+                    blob = handle.read()
+                if len(blob) != CHECKPOINT_BLOCK_SIZE \
+                        or hashlib.sha256(blob).hexdigest() != digest:
+                    raise CheckpointConflict('checkpoint payload is corrupt')
+                blocks[member].append(blob)
+        return {'run': meta['run'], 'state': meta['state'], 'step': meta['step'],
+                'blocks': {member: tuple(blobs) for member, blobs in blocks.items()}}
+
+    def pause_checkpoint(self, job, run, step, stopped):
+        if not isinstance(stopped, (set, frozenset, list, tuple)) \
+                or any(not isinstance(name, str) or not name for name in stopped) \
+                or len(set(stopped)) != len(stopped):
+            raise ValueError('invalid stopped member set')
+        if type(step) is not int:
+            raise ValueError('invalid checkpoint step')
+        with self._db(write=True) as db:
+            meta = self._cp_load(db, job)
+            if meta is None:
+                raise CheckpointConflict('unknown checkpoint')
+            if run != meta['run']:
+                raise CheckpointConflict('stale run identity')
+            if meta['state'] != 'running':
+                raise CheckpointConflict('checkpoint is not running')
+            if meta['step'] is None or step != meta['step']:
+                raise CheckpointConflict('the paused step is not the published step')
+            if set(stopped) != {m.name for m in meta['members']}:
+                raise CheckpointConflict('stop confirmation must cover the whole group')
+            # I/O state flips to paused and the whole group gives back its slots in
+            # this single transaction.
+            db.execute("UPDATE checkpoints SET state='paused' WHERE job=? AND run=?",
+                       (job, run))
+            db.execute('DELETE FROM placements WHERE job=?', (job,))
+            db.execute('DELETE FROM copies WHERE job=?', (job,))
+            returned = len(meta['members'])
+        return returned
+
+    def resume_checkpoint(self, job, run, step):
+        if type(step) is not int:
+            raise ValueError('invalid checkpoint step')
+        with self._db(write=True) as db:
+            meta = self._cp_load(db, job)
+            if meta is None:
+                raise CheckpointConflict('unknown checkpoint')
+            if run != meta['run']:
+                raise CheckpointConflict('stale run identity')
+            if meta['state'] != 'paused':
+                raise CheckpointConflict('checkpoint is not paused')
+            if meta['step'] != step:
+                raise CheckpointConflict('the resume step is not the published step')
+            if db.execute('SELECT 1 FROM drains LIMIT 1').fetchone():
+                raise CheckpointConflict('an evacuating pool cannot resume checkpoints')
+            members = meta['members']
+            # Re-reserve the whole group under the current capacity and the old
+            # admission rules (eligible sets, spread, timeline peaks and guards).
+            workers = self._free_workers(db)
+            guard = self._load_guard(db)
+            budget = _Budget()
+            if guard is None:
+                placement = self._solve(workers, members, meta['spread'], budget=budget)
+            else:
+                placement, physical, guard_blocked = self._solve_guarded(
+                    workers, members, meta['spread'], guard, budget)
+                if placement is None:
+                    if physical and guard_blocked:
+                        raise GuardBlocked('guard blocked by checkpoint resume')
+                    raise NoPlacement('no complete layout fits')
+            self._insert_reservation(db, job, members, placement)
+            new_run = self._cp_new_run(db)
+            db.execute("UPDATE checkpoints SET run=?, state='running' WHERE job=? AND run=?",
+                       (new_run, job, run))
+        return {'run': new_run, 'placement': dict(placement)}
+
+    def forget_checkpoint(self, job, run):
+        with self._db(write=True) as db:
+            meta = self._cp_load(db, job)
+            if meta is None:
+                raise CheckpointConflict('unknown checkpoint')
+            if run != meta['run']:
+                raise CheckpointConflict('stale run identity')
+            data_dir = meta['data_dir']
+            db.execute('DELETE FROM checkpoint_blocks WHERE job=?', (job,))
+            db.execute('DELETE FROM checkpoints WHERE job=?', (job,))
+        obj_dir = os.path.join(data_dir, 'obj')
+        if os.path.isdir(obj_dir):
+            for name in os.listdir(obj_dir):
+                try:
+                    os.unlink(os.path.join(obj_dir, name))
+                except FileNotFoundError:
+                    pass
+            try:
+                os.rmdir(obj_dir)
+            except OSError:
+                pass
+        tmp_path = os.path.join(data_dir, 'tmp')
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+        return None
+
+    def recover_checkpoint(self):
+        with self._db() as db:
+            rows = db.execute('SELECT job, data_dir FROM checkpoints').fetchall()
+        for job, data_dir in rows:
+            with self._db() as db:
+                referenced = {digest for (digest,) in db.execute(
+                    'SELECT DISTINCT digest FROM checkpoint_blocks WHERE job=?', (job,))}
+            # Payload objects are immutable and content-addressed: anything the
+            # metadata does not point at is an aborted update's leftover.
+            self._cp_gc_objects(data_dir, referenced)
+            tmp_path = os.path.join(data_dir, 'tmp')
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
+        return None
 
     # =========================================================== timed windows
     @staticmethod
