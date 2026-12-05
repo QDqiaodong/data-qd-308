@@ -135,6 +135,122 @@ with TemporaryDirectory() as temp:
 
 Run it with `python3 -B drain_demo.py`.
 
+## Timed windows and backfill
+
+A pool keeps its own integer-tick clock, starting at 0 and ranging through
+1,000,000,000. `Scheduler.advance_time(now)` is the only way to move it:
+repeating the current tick is allowed and returns `None`, while going backwards
+or out of range raises `ValueError`. Every window below is half-open
+`[start, end)`; the caller runs inside a window and stops holding slots at its
+right boundary, and the next window may only start after the previous one's
+successful acknowledgement. Clock and all timeline state live in the same
+SQLite library and survive process restarts.
+
+### Fixed group reservations
+
+`Scheduler.reserve_window(job, members, *, start, end, spread=False)` reserves a
+fixed-window job from `start` to `end` (`start >= now`, `end > start`) and
+returns the same `{member: worker}` mapping as an ordinary reservation. Each
+member keeps one worker for the whole window, using the same `Member`,
+eligibility, slot and rack-`spread` rules as `reserve`. Every used worker must
+offer the required slots throughout the whole window; if no single complete
+layout covers every tick, `NoPlacement` is raised (or `SearchBudgetExhausted`
+when the shared 50,000-candidate budget runs out).
+
+`Scheduler.window_placement(job)` returns that identical mapping from
+reception until the window end; an unknown or expired window returns `{}`. An
+ordinary indefinite `reserve` already takes received-but-not-started windows
+into account: it keeps searching until it finds a complete layout that never
+collides with any received window, so an unbounded reservation cannot pre-empt
+a calibration slot. Ordinary and window jobs may share a name; a fixed job's
+name becomes reusable once its window expires. Ordinary `placement`/`release`
+continue to handle plain reservations.
+
+### Backfill jobs with checkpoints and failure replanning
+
+`Scheduler.plan_backfill(job, members, *, earliest, deadline, work, checkpoint,
+spread=False)` schedules background work of `work` integer ticks (1..256)
+inside `now <= earliest < deadline`. `checkpoint` is the extra tick cost of
+writing one checkpoint (1..256), or `None` to forbid splitting. The plan is
+either one continuous segment, or — when checkpoints are allowed — two
+positive-work segments: the first segment's checkpoint keeps its whole layout,
+counts toward the segment length but not toward the work, and the second
+segment may use a different layout that crosses an occupied gap. Every segment
+satisfies the same eligibility, whole-group slot, real-interval and rack rules
+as a fixed window. On success it returns
+`{"state": "planned", "attempt": 1, "remaining": work, "segments": [...]}`,
+where each segment is `{"start", "end", "work", "placement"}` ordered by time;
+`backfill_status(job)` returns the same structure, or `None` for an unknown
+job. Once received, a plan's intervals and layouts are protected like fixed
+windows.
+
+`Scheduler.report_backfill(job, attempt, segment, *, ok)` confirms a segment
+(numbered from 0 within the attempt) in order; the clock must be at or past the
+segment's end. The first confirmation returns `True`; re-sending an already
+confirmed segment with the same result inside the same attempt returns
+`False`. An old attempt, an out-of-order or premature acknowledgement, an
+opposite result, or an acknowledgement in a non-`planned` state raises
+`TimelineConflict`. A success deducts the segment's `work` from `remaining`;
+when all segments are confirmed the state becomes `done`. A failure keeps the
+work (no deduction), preserves progress confirmed earlier, cancels the segments
+that had not run, and sets the state to `failed`. No other job's intervals
+change, and a failure without checkpoint support saves no half-segment
+progress.
+
+`Scheduler.retry_backfill(job, *, earliest, deadline)` only accepts a `failed`
+job and replans its `remaining` work with the original members, rack and
+checkpoint parameters, keeping the confirmed progress; `attempt` increases
+strictly. If nothing fits, the failure state and progress are kept unchanged.
+`Scheduler.discard_backfill(job)` only removes `done`/`failed` records
+(returning `None`); any other state raises `TimelineConflict`, and records
+otherwise persist until explicitly discarded. Unexpired fixed windows plus
+not-yet-discarded backfill records share one 16-entry namespace; invalid
+arguments, duplicate names and reaching the cap raise `ValueError`.
+
+### Minimal operation sequence
+
+Advancing the clock, confirming a failed segment and replanning takes only
+these public calls:
+
+```python
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from gang import Member, Scheduler, Worker
+
+with TemporaryDirectory() as temp:
+    s = Scheduler(Path(temp) / 'pool.db', (Worker('a', 'r1', 2),))
+    # A fixed calibration window occupies both slots of a on [4, 7).
+    s.reserve_window('calibration', (Member('probe', 2, ('a',)),), start=4, end=7)
+    # Five work ticks, one tick may be spent writing a checkpoint.
+    plan = s.plan_backfill('scavenger', (Member('s', 2, ('a',)),),
+                           earliest=0, deadline=16, work=5, checkpoint=1)
+    # Confirm segments in order; advance the clock to each segment end first.
+    for seq, segment in enumerate(plan['segments']):
+        s.advance_time(segment['end'])
+        ok = seq != len(plan['segments']) - 1      # let the last segment fail
+        assert s.report_backfill('scavenger', plan['attempt'], seq, ok=ok) is True
+    failed = s.backfill_status('scavenger')        # state == 'failed', progress kept
+    # Reopen the library any time; the remaining work is durable.
+    s = Scheduler(Path(temp) / 'pool.db', (Worker('a', 'r1', 2),))
+    retried = s.retry_backfill('scavenger', earliest=16, deadline=32)
+    for seq, segment in enumerate(retried['segments']):
+        s.advance_time(segment['end'])
+        assert s.report_backfill('scavenger', retried['attempt'], seq, ok=True) is True
+    assert s.backfill_status('scavenger')['state'] == 'done'
+    assert s.discard_backfill('scavenger') is None
+```
+
+### Coexistence with drains, guards and federations
+
+A pool that is draining, holds an emergency guard spec, or has joined a
+cross-pool `Federation` rejects new fixed windows and new backfill plans or
+retries with `TimelineConflict`. Conversely, while a pool has unfinished timed
+occupancy (an unexpired window or a `planned` backfill), starting a drain,
+setting/claiming a guard or joining a federation raises the same error. Workers
+already disabled by a drain stay disabled. A library that never uses timed
+occupancy behaves exactly as before, and old database files open and migrate
+transparently.
+
 ## Run locally
 
 Python 3.9+ and its standard-library SQLite module. The demo uses synthetic workers and a temporary reservation database.
@@ -146,6 +262,7 @@ python3 -m venv .venv
 .venv/bin/python -B demo.py
 .venv/bin/python -B drain_demo.py
 .venv/bin/python -B federation_demo.py
+.venv/bin/python -B window_acceptance.py
 ```
 
 Expected demonstration output

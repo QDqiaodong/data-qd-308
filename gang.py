@@ -62,6 +62,14 @@ class FederationConflict(Exception):
     """Another cross-pool change is still executing, or a pending one exists."""
 
 
+class TimelineConflict(Exception):
+    """A fixed-window or backfill timeline rule rejects the operation."""
+
+
+MAX_TICK = 1_000_000_000
+TIMELINE_LIMIT = 16
+
+
 class _Budget:
     def __init__(self, limit=SEARCH_BUDGET):
         self.n = limit
@@ -273,7 +281,7 @@ def _guard_fits(catalog, free, members, spread, budget):
 class Scheduler:
     def __init__(self, path, workers):
         self.path = path
-        rows = sorted((w.name, w.rack, w.slots) for w in workers)
+        rows = sorted([(w.name, w.rack, w.slots) for w in workers])
         if (not rows or len(rows) > 16 or len({w[0] for w in rows}) != len(rows)
                 or any(not name or not rack or type(slots) is not int or not 1 <= slots <= 1024
                        for name, rack, slots in rows)):
@@ -298,6 +306,17 @@ class Scheduler:
                        'slots INTEGER, coord TEXT, state TEXT, PRIMARY KEY(job,member))')
             db.execute('CREATE TABLE IF NOT EXISTS fed_pool_owner (id INTEGER PRIMARY KEY CHECK(id=1), '
                        'coord TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK(id=1), now INTEGER)')
+            db.execute('CREATE TABLE IF NOT EXISTS windows (job TEXT PRIMARY KEY, start INTEGER, '
+                       'end INTEGER, spread INTEGER, members TEXT, placement TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS backfill_jobs (job TEXT PRIMARY KEY, attempt INTEGER, '
+                       'state TEXT, work INTEGER, remaining INTEGER, checkpoint INTEGER, spread INTEGER, '
+                       'members TEXT, confirmed INTEGER)')
+            db.execute('CREATE TABLE IF NOT EXISTS backfill_segments (job TEXT, attempt INTEGER, seq INTEGER, '
+                       'start INTEGER, end INTEGER, work INTEGER, placement TEXT, state TEXT, '
+                       'PRIMARY KEY(job,attempt,seq))')
+            if not db.execute('SELECT 1 FROM clock LIMIT 1').fetchone():
+                db.execute('INSERT INTO clock VALUES (1,0)')
             current = db.execute('SELECT * FROM workers ORDER BY name').fetchall()
             if current and current != rows:
                 raise ValueError('worker catalog differs from stored catalog')
@@ -340,7 +359,10 @@ class Scheduler:
             '- COALESCE((SELECT SUM(p.slots) FROM placements p WHERE p.worker=w.name), 0) '
             '- COALESCE((SELECT SUM(f.slots) FROM fed_occupancy f WHERE f.worker=w.name), 0) '
             'FROM workers w ORDER BY w.name').fetchall()
-        return [(name, rack, -1 if name in blocked else free) for name, rack, free in rows]
+        now = self._now(db)
+        peak = self._timeline_peak(db, now)
+        return [(name, rack, -1 if name in blocked else free - peak.get(name, 0))
+                for name, rack, free in rows]
 
     def _reserve_plain(self, db, job, members, spread):
         workers = self._free_workers(db)
@@ -534,6 +556,8 @@ class Scheduler:
             if members is None:
                 db.execute('DELETE FROM guards')
                 return None
+            if self._has_live_timeline(db, self._now(db)):
+                raise TimelineConflict('timed window occupancy must finish before an emergency spec')
             if db.execute("SELECT 1 FROM drains WHERE state='draining' LIMIT 1").fetchone():
                 raise DrainConflict('cannot set a guard while draining')
             catalog = {row[0] for row in db.execute('SELECT name FROM workers')}
@@ -551,6 +575,8 @@ class Scheduler:
             guard = self._load_guard(db)
             if guard is None:
                 raise ValueError('no guard spec')
+            if self._has_live_timeline(db, self._now(db)):
+                raise TimelineConflict('timed window occupancy must finish before claiming a guard')
             if db.execute("SELECT 1 FROM drains WHERE state='draining' LIMIT 1").fetchone():
                 raise DrainConflict('cannot claim a guard while draining')
             if db.execute('SELECT 1 FROM placements WHERE job=? LIMIT 1', (job,)).fetchone():
@@ -580,6 +606,8 @@ class Scheduler:
                 raise DrainConflict('a guard spec must be cleared before draining')
             if db.execute('SELECT 1 FROM fed_occupancy LIMIT 1').fetchone():
                 raise DrainConflict('cross-pool reservations must be released before draining')
+            if self._has_live_timeline(db, self._now(db)):
+                raise TimelineConflict('timed window occupancy must finish before draining')
             reserved = {(job, member): (host, slots)
                         for job, member, host, slots in db.execute(
                             'SELECT job, member, worker, slots FROM placements')}
@@ -756,6 +784,439 @@ class Scheduler:
             db.execute('DELETE FROM copies WHERE job=?', (job,))
             return db.execute('DELETE FROM placements WHERE job=?', (job,)).rowcount
 
+    # =========================================================== timed windows
+    @staticmethod
+    def _valid_gang(members):
+        return (1 <= len(members) <= 12
+                and len({m.name for m in members}) == len(members)
+                and all(isinstance(m.name, str) and m.name and type(m.slots) is int
+                        and 1 <= m.slots <= 1024 and isinstance(m.eligible, tuple) for m in members))
+
+    @staticmethod
+    def _members_json(members):
+        return json.dumps([{'name': m.name, 'slots': m.slots, 'eligible': list(m.eligible)}
+                           for m in members])
+
+    @staticmethod
+    def _members_from_json(raw):
+        return tuple(Member(m['name'], m['slots'], tuple(m['eligible'])) for m in json.loads(raw))
+
+    def _now(self, db):
+        return db.execute('SELECT now FROM clock WHERE id=1').fetchone()[0]
+
+    def advance_time(self, now):
+        if type(now) is not int or not 0 <= now <= MAX_TICK:
+            raise ValueError('time must be an integer tick in [0, 1_000_000_000]')
+        with self._db(write=True) as db:
+            current = self._now(db)
+            if now < current:
+                raise ValueError('the pool clock cannot move backwards')
+            if now != current:
+                db.execute('UPDATE clock SET now=? WHERE id=1', (now,))
+        return None
+
+    def _prune_windows(self, db, now):
+        db.execute('DELETE FROM windows WHERE end<=?', (now,))
+
+    def _timeline_intervals(self, db, now):
+        """All protected (start, end, worker, slots) intervals still open at ``now``."""
+        intervals = []
+        for start, end, members_raw, placement_raw in db.execute(
+                'SELECT start, end, members, placement FROM windows WHERE end>? ORDER BY start, end',
+                (now,)):
+            placement = json.loads(placement_raw)
+            slots = {m['name']: m['slots'] for m in json.loads(members_raw)}
+            for member, worker in placement.items():
+                intervals.append((start, end, worker, slots[member]))
+        member_slots = {
+            job: {m['name']: m['slots'] for m in json.loads(raw)}
+            for job, raw in db.execute('SELECT job, members FROM backfill_jobs')}
+        for start, end, job, placement_raw in db.execute(
+                "SELECT s.start, s.end, s.job, s.placement FROM backfill_segments s "
+                "JOIN backfill_jobs j ON j.job=s.job AND j.attempt=s.attempt "
+                "WHERE j.state='planned' AND s.end>? ORDER BY s.start, s.end", (now,)):
+            slots = member_slots[job]
+            for member, worker in json.loads(placement_raw).items():
+                intervals.append((start, end, worker, slots[member]))
+        return intervals
+
+    def _timeline_peak(self, db, now):
+        """Per-worker maximum slot count protected concurrently after ``now``."""
+        events = {}
+        for start, end, worker, slots in self._timeline_intervals(db, now):
+            events.setdefault(worker, []).append((start, slots))
+            events.setdefault(worker, []).append((end, -slots))
+        peak = {}
+        for worker, changes in events.items():
+            running = best = 0
+            for tick in sorted({tick for tick, _ in changes}):
+                running += sum(delta for at, delta in changes if at == tick)
+                best = max(best, running)
+            peak[worker] = best
+        return peak
+
+    def _slices(self, db, now, lo, hi):
+        """Free-slot maps over the constant-occupancy slices covering [lo, hi)."""
+        intervals = self._timeline_intervals(db, now)
+        bounds = {lo, hi}
+        for start, end, _, _ in intervals:
+            if start < hi and end > lo:
+                bounds.add(max(lo, start))
+                bounds.add(min(hi, end))
+        points = sorted(bounds)
+        catalog = {name: (rack, slots)
+                   for name, rack, slots in db.execute('SELECT name, rack, slots FROM workers')}
+        blocked = {row[0] for row in db.execute('SELECT worker FROM drains')}
+        slices = []
+        for index in range(len(points) - 1):
+            left, right = points[index], points[index + 1]
+            if right <= left:
+                continue
+            used = {name: 0 for name in catalog}
+            for start, end, worker, slots in intervals:
+                if start < right and end > left:
+                    used[worker] += slots
+            free = {}
+            for name, (_, capacity) in catalog.items():
+                free[name] = -1 if name in blocked else capacity - used[name]
+            workers = [(name, catalog[name][0], free[name]) for name in sorted(free)]
+            slices.append((left, right, workers, free))
+        return slices
+
+    @staticmethod
+    def _solve_one(workers, members, spread, budget):
+        """Find one complete gang layout; raise NoPlacement/SearchBudgetExhausted."""
+        return Scheduler._solve(workers, members, spread, budget=budget)
+
+    @staticmethod
+    def _solve_all_maps(slices, members, spread, budget):
+        """One fixed mapping that fits every slice; each member keeps one worker."""
+        options = {}
+        for member in members:
+            choices = None
+            for _, _, workers, _ in slices:
+                here = {name for name, _, slots in workers
+                        if slots >= member.slots and (not member.eligible or name in member.eligible)}
+                choices = here if choices is None else choices & here
+            options[member.name] = sorted(choices or ())
+        ordered = sorted(members, key=lambda m: (len(options[m.name]), -m.slots, m.name))
+        racks_by_worker = {}
+        for _, _, workers, _ in slices:
+            for name, rack, _ in workers:
+                racks_by_worker[name] = rack
+        assigned, racks = {}, set()
+
+        def fits(worker, member):
+            return all(free_map[worker] >= member.slots
+                       for _, _, _, free_map in slices)
+
+        def search(index):
+            if index == len(ordered):
+                return True
+            member = ordered[index]
+            for worker in options[member.name]:
+                budget.tick()
+                rack = racks_by_worker[worker]
+                if not fits(worker, member) or (spread and rack in racks):
+                    continue
+                assigned[member.name] = worker
+                if spread:
+                    racks.add(rack)
+                if search(index + 1):
+                    return True
+                if spread:
+                    racks.remove(rack)
+                del assigned[member.name]
+            return False
+
+        if not search(0):
+            return None
+        return assigned
+
+    def _timeline_blocked(self, db):
+        if db.execute("SELECT 1 FROM drains WHERE state='draining' LIMIT 1").fetchone():
+            return True
+        if db.execute('SELECT 1 FROM guards WHERE id=1').fetchone():
+            return True
+        if db.execute('SELECT 1 FROM fed_pool_owner LIMIT 1').fetchone():
+            return True
+        return False
+
+    def _has_live_timeline(self, db, now):
+        if db.execute('SELECT 1 FROM windows WHERE end>? LIMIT 1', (now,)).fetchone():
+            return True
+        if db.execute("SELECT 1 FROM backfill_jobs WHERE state='planned' LIMIT 1").fetchone():
+            return True
+        return False
+
+    def _timeline_count(self, db, now):
+        windows = db.execute('SELECT COUNT(*) FROM windows WHERE end>?', (now,)).fetchone()[0]
+        backfills = db.execute('SELECT COUNT(*) FROM backfill_jobs').fetchone()[0]
+        return windows + backfills
+
+    def reserve_window(self, job, members, *, start, end, spread=False):
+        members = tuple(members)
+        if (not isinstance(job, str) or not job or not self._valid_gang(members)
+                or not isinstance(spread, bool)
+                or type(start) is not int or type(end) is not int):
+            raise ValueError('invalid fixed window')
+        with self._db(write=True) as db:
+            now = self._now(db)
+            if not (start >= now and end > start):
+                raise ValueError('window must start at or after now and end after start')
+            self._prune_windows(db, now)
+            if self._timeline_blocked(db):
+                raise TimelineConflict('pool is draining, holds a guard, or joins cross-pool coordination')
+            if (db.execute('SELECT 1 FROM windows WHERE job=?', (job,)).fetchone()
+                    or db.execute('SELECT 1 FROM backfill_jobs WHERE job=?', (job,)).fetchone()):
+                raise ValueError('timeline job name already in use')
+            catalog = {row[0] for row in db.execute('SELECT name FROM workers')}
+            if any(m.eligible and any(name not in catalog for name in m.eligible) for m in members):
+                raise ValueError('unknown eligible worker')
+            if self._timeline_count(db, now) >= TIMELINE_LIMIT:
+                raise ValueError('timeline job limit reached')
+            slices = self._slices(db, now, start, end)
+            budget = _Budget()
+            placement = self._solve_all_maps(slices, members, spread, budget)
+            if placement is None:
+                raise NoPlacement('no complete layout fits the whole window')
+            db.execute('INSERT INTO windows VALUES (?,?,?,?,?,?)',
+                       (job, start, end, int(spread), self._members_json(members),
+                        json.dumps(placement)))
+            return dict(placement)
+
+    def window_placement(self, job):
+        if not isinstance(job, str) or not job:
+            raise ValueError('invalid job')
+        with self._db() as db:
+            now = self._now(db)
+            row = db.execute('SELECT placement, end FROM windows WHERE job=?', (job,)).fetchone()
+            if not row or row[1] <= now:
+                return {}
+            return dict(json.loads(row[0]))
+
+    # ------------------------------------------------------------- backfills
+    def _plan_segments(self, db, now, earliest, deadline, members, work, checkpoint, spread, budget):
+        """Return a feasible one- or two-segment plan, or None if nothing fits."""
+        slices = self._slices(db, now, earliest, deadline)
+        runs = []
+        for left, right, workers, _ in slices:
+            if runs and runs[-1][1] == left and runs[-1][2] == workers:
+                runs[-1] = (runs[-1][0], right, workers)
+            else:
+                runs.append((left, right, workers))
+        layouts = {}
+
+        def layout(run_index):
+            if run_index not in layouts:
+                layouts[run_index] = self._solve_one(
+                    runs[run_index][2], members, spread, budget)
+            return layouts[run_index]
+
+        # First preference: one continuous segment with a single layout.
+        for run_index, (left, right, workers) in enumerate(runs):
+            if right - left >= work:
+                try:
+                    placement = layout(run_index)
+                except SearchBudgetExhausted:
+                    raise
+                except NoPlacement:
+                    continue
+                return [{'start': left, 'end': left + work, 'work': work,
+                         'placement': dict(placement)}]
+        if checkpoint is None:
+            return None
+        # Second preference: two positive-work segments joined by a checkpoint.
+        # The first segment starts at a run's left edge; the second one lands in
+        # a strictly later run, so the checkpoint can straddle the occupied gap.
+        for run_index, (left, right, workers) in enumerate(runs):
+            span = right - left
+            max_first = min(work - 1, span - checkpoint)
+            if max_first < 1:
+                continue
+            try:
+                first_map = layout(run_index)
+            except SearchBudgetExhausted:
+                raise
+            except NoPlacement:
+                continue
+            for first_work in range(1, max_first + 1):
+                seg1_end = left + first_work + checkpoint
+                second_work = work - first_work
+                for next_index in range(run_index + 1, len(runs)):
+                    next_left, next_right, _ = runs[next_index]
+                    cand_start = max(next_left, seg1_end)
+                    if next_right - cand_start < second_work:
+                        continue
+                    try:
+                        second_map = layout(next_index)
+                    except SearchBudgetExhausted:
+                        raise
+                    except NoPlacement:
+                        continue
+                    return [
+                        {'start': left, 'end': seg1_end, 'work': first_work,
+                         'placement': dict(first_map)},
+                        {'start': cand_start, 'end': cand_start + second_work,
+                         'work': second_work, 'placement': dict(second_map)},
+                    ]
+        return None
+
+    def plan_backfill(self, job, members, *, earliest, deadline, work, checkpoint, spread=False):
+        members = tuple(members)
+        if (not isinstance(job, str) or not job or not self._valid_gang(members)
+                or not isinstance(spread, bool)
+                or type(earliest) is not int or type(deadline) is not int
+                or type(work) is not int or not 1 <= work <= 256
+                or (checkpoint is not None
+                    and (type(checkpoint) is not int or not 1 <= checkpoint <= 256))):
+            raise ValueError('invalid backfill plan')
+        with self._db(write=True) as db:
+            now = self._now(db)
+            if not (now <= earliest < deadline):
+                raise ValueError('backfill window must satisfy now <= earliest < deadline')
+            self._prune_windows(db, now)
+            if self._timeline_blocked(db):
+                raise TimelineConflict('pool is draining, holds a guard, or joins cross-pool coordination')
+            if (db.execute('SELECT 1 FROM windows WHERE job=?', (job,)).fetchone()
+                    or db.execute('SELECT 1 FROM backfill_jobs WHERE job=?', (job,)).fetchone()):
+                raise ValueError('timeline job name already in use')
+            catalog = {row[0] for row in db.execute('SELECT name FROM workers')}
+            if any(m.eligible and any(name not in catalog for name in m.eligible) for m in members):
+                raise ValueError('unknown eligible worker')
+            if self._timeline_count(db, now) >= TIMELINE_LIMIT:
+                raise ValueError('timeline job limit reached')
+            budget = _Budget()
+            segments = self._plan_segments(db, now, earliest, deadline, members, work,
+                                           checkpoint, spread, budget)
+            if segments is None:
+                raise NoPlacement('the required work cannot fit inside the window')
+            db.execute('INSERT INTO backfill_jobs VALUES (?,?,?,?,?,?,?,?,?)',
+                       (job, 1, 'planned', work, work,
+                        checkpoint if checkpoint is None else checkpoint,
+                        int(spread), self._members_json(members), 0))
+            self._insert_segments(db, job, 1, segments)
+            return self._backfill_status(db, job)
+
+    @staticmethod
+    def _insert_segments(db, job, attempt, segments):
+        for seq, segment in enumerate(segments):
+            db.execute('INSERT INTO backfill_segments VALUES (?,?,?,?,?,?,?,?)',
+                       (job, attempt, seq, segment['start'], segment['end'], segment['work'],
+                        json.dumps(segment['placement']), 'pending'))
+
+    def _backfill_status(self, db, job):
+        row = db.execute('SELECT attempt, state, remaining FROM backfill_jobs WHERE job=?',
+                         (job,)).fetchone()
+        if not row:
+            return None
+        attempt, state, remaining = row
+        segments = [{'start': start, 'end': end, 'work': work,
+                     'placement': dict(json.loads(placement_raw))}
+                    for start, end, work, placement_raw in db.execute(
+                        'SELECT start, end, work, placement FROM backfill_segments '
+                        'WHERE job=? AND attempt=? ORDER BY seq', (job, attempt))]
+        return {'state': state, 'attempt': attempt, 'remaining': remaining, 'segments': segments}
+
+    def backfill_status(self, job):
+        if not isinstance(job, str) or not job:
+            raise ValueError('invalid job')
+        with self._db() as db:
+            status = self._backfill_status(db, job)
+            return None if status is None else status
+
+    def report_backfill(self, job, attempt, segment, *, ok):
+        if (not isinstance(job, str) or not job or type(attempt) is not int
+                or type(segment) is not int or not isinstance(ok, bool)):
+            raise ValueError('invalid backfill acknowledgement')
+        with self._db(write=True) as db:
+            now = self._now(db)
+            row = db.execute('SELECT state, attempt, confirmed FROM backfill_jobs WHERE job=?',
+                             (job,)).fetchone()
+            if not row:
+                raise TimelineConflict('unknown backfill job')
+            state, current_attempt, confirmed = row
+            if attempt != current_attempt:
+                raise TimelineConflict('acknowledgement does not match the active attempt')
+            seg_row = db.execute(
+                'SELECT seq, start, end, work, state FROM backfill_segments '
+                'WHERE job=? AND attempt=? ORDER BY seq', (job, attempt)).fetchall()
+            if segment < 0 or segment >= len(seg_row):
+                raise TimelineConflict('unknown segment')
+            seq, start, end, work, seg_state = seg_row[segment]
+            # An already-finalized segment only accepts an idempotent replay with
+            # the same result, whether the attempt itself is still planned or not.
+            if seg_state in ('done', 'failed'):
+                if seg_state == ('done' if ok else 'failed'):
+                    return False
+                raise TimelineConflict('acknowledgement result does not match confirmed segment')
+            if state != 'planned':
+                raise TimelineConflict('acknowledgement does not match the active attempt')
+            if segment != confirmed:
+                raise TimelineConflict('segments must be acknowledged in order')
+            if now < end:
+                raise TimelineConflict('segment cannot be confirmed before its end tick')
+            if ok:
+                db.execute("UPDATE backfill_segments SET state='done' WHERE job=? AND attempt=? AND seq=?",
+                           (job, attempt, seq))
+                db.execute('UPDATE backfill_jobs SET confirmed=?, remaining=remaining-? WHERE job=?',
+                           (confirmed + 1, work, job))
+                if confirmed + 1 == len(seg_row):
+                    db.execute("UPDATE backfill_jobs SET state='done' WHERE job=?", (job,))
+            else:
+                db.execute("UPDATE backfill_segments SET state='failed' WHERE job=? AND attempt=? AND seq=?",
+                           (job, attempt, seq))
+                db.execute("UPDATE backfill_segments SET state='cancelled' WHERE job=? AND attempt=? AND seq>?",
+                           (job, attempt, seq))
+                db.execute("UPDATE backfill_jobs SET state='failed' WHERE job=?", (job,))
+            return True
+
+    def retry_backfill(self, job, *, earliest, deadline):
+        if (not isinstance(job, str) or not job or type(earliest) is not int
+                or type(deadline) is not int):
+            raise ValueError('invalid backfill retry')
+        with self._db(write=True) as db:
+            now = self._now(db)
+            if not (now <= earliest < deadline):
+                raise ValueError('backfill window must satisfy now <= earliest < deadline')
+            row = db.execute(
+                'SELECT attempt, state, remaining, work, checkpoint, spread, members '
+                'FROM backfill_jobs WHERE job=?', (job,)).fetchone()
+            if not row:
+                raise TimelineConflict('unknown backfill job')
+            attempt, state, remaining, work, checkpoint, spread, members_raw = row
+            if state != 'failed':
+                raise TimelineConflict('only failed backfill jobs may be retried')
+            if self._timeline_blocked(db):
+                raise TimelineConflict('pool is draining, holds a guard, or joins cross-pool coordination')
+            self._prune_windows(db, now)
+            if self._timeline_count(db, now) >= TIMELINE_LIMIT:
+                raise ValueError('timeline job limit reached')
+            members = self._members_from_json(members_raw)
+            budget = _Budget()
+            segments = self._plan_segments(db, now, earliest, deadline, members, remaining,
+                                           checkpoint, bool(spread), budget)
+            if segments is None:
+                return self._backfill_status(db, job)
+            new_attempt = attempt + 1
+            db.execute('UPDATE backfill_jobs SET attempt=?, state=?, remaining=?, confirmed=? WHERE job=?',
+                       (new_attempt, 'planned', remaining, 0, job))
+            self._insert_segments(db, job, new_attempt, segments)
+            return self._backfill_status(db, job)
+
+    def discard_backfill(self, job):
+        if not isinstance(job, str) or not job:
+            raise ValueError('invalid job')
+        with self._db(write=True) as db:
+            state = db.execute('SELECT state FROM backfill_jobs WHERE job=?', (job,)).fetchone()
+            if not state:
+                raise TimelineConflict('unknown backfill job')
+            if state[0] not in ('done', 'failed'):
+                raise TimelineConflict('only finished backfill records may be discarded')
+            db.execute('DELETE FROM backfill_segments WHERE job=?', (job,))
+            db.execute('DELETE FROM backfill_jobs WHERE job=?', (job,))
+        return None
+
     # ----------------------------------------------------------------- helpers
     @staticmethod
     def _require_drain(db, worker):
@@ -839,6 +1300,22 @@ class Federation:
                            'PRIMARY KEY(job,member))')
                 db.execute('CREATE TABLE IF NOT EXISTS fed_pool_owner '
                            '(id INTEGER PRIMARY KEY CHECK(id=1), coord TEXT)')
+                db.execute('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK(id=1), now INTEGER)')
+                db.execute('CREATE TABLE IF NOT EXISTS windows (job TEXT PRIMARY KEY, start INTEGER, '
+                           'end INTEGER, spread INTEGER, members TEXT, placement TEXT)')
+                db.execute('CREATE TABLE IF NOT EXISTS backfill_jobs (job TEXT PRIMARY KEY, attempt INTEGER, '
+                           'state TEXT, work INTEGER, remaining INTEGER, checkpoint INTEGER, spread INTEGER, '
+                           'members TEXT, confirmed INTEGER)')
+                db.execute('CREATE TABLE IF NOT EXISTS backfill_segments (job TEXT, attempt INTEGER, seq INTEGER, '
+                           'start INTEGER, end INTEGER, work INTEGER, placement TEXT, state TEXT, '
+                           'PRIMARY KEY(job,attempt,seq))')
+                if not db.execute('SELECT 1 FROM clock LIMIT 1').fetchone():
+                    db.execute('INSERT INTO clock VALUES (1,0)')
+                now = db.execute('SELECT now FROM clock WHERE id=1').fetchone()[0]
+                if (db.execute('SELECT 1 FROM windows WHERE end>? LIMIT 1', (now,)).fetchone()
+                        or db.execute("SELECT 1 FROM backfill_jobs WHERE state='planned' LIMIT 1").fetchone()):
+                    raise TimelineConflict(
+                        'a pool with unfinished timed window occupancy cannot join cross-pool coordination')
                 owner = db.execute('SELECT coord FROM fed_pool_owner WHERE id=1').fetchone()
                 if owner and owner[0] != self.path:
                     raise ValueError('pool already belongs to another federation')
